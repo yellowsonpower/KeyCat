@@ -94,14 +94,44 @@
     comparison: '#2dd4bf', query: '#4ade80', synthesis: '#f87171', finding: '#a855f7', other: '#94a3b8' };
   const normType = t => TYPE_DIR[String(t || '').toLowerCase().trim()] ? String(t).toLowerCase().trim() : 'concept';
   const safeName = s => (s || 'untitled').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
-  async function subDir(root, name) { return root.getDirectoryHandle(name, { create: true }); }
+  // Tauri 下用 IPC 让 Rust 落盘；网页下用浏览器的 File System Access API。
+  // 两种后层的 dir 参数统一成"相对 wiki 根目录的路径字符串"：网页版额外映射成目录句柄。
+  const wikiIpc = msg => window.webkit.messageHandlers.wiki.postMessage(msg);
+  async function subDir(root, name) {
+    if (inTauri) return root ? root + '/' + name : name;
+    return root.getDirectoryHandle(name, { create: true });
+  }
   async function writeText(dir, name, text) {
+    if (inTauri) {
+      const path = dir ? dir + '/' + name : name;
+      const r = await wikiIpc({ action: 'write', path, text });
+      if (!r || !r.ok) throw new Error((r && r.error) || 'wiki write failed');
+      return;
+    }
     const f = await dir.getFileHandle(name, { create: true });
     const w = await f.createWritable();
     await w.write(text); await w.close();
   }
   async function readPages(dir, out = []) {
     // 递归读 wiki/ 及其子目录（entities / concepts / sources ...），跳过索引和日志
+    if (inTauri) {
+      const r = await wikiIpc({ action: 'list', path: dir || '' });
+      if (!r || !r.ok) return out;
+      for (const e of r.entries || []) {
+        const rel = dir ? dir + '/' + e.name : e.name;
+        if (e.kind === 'directory') { await readPages(rel, out); continue; }
+        if (!e.name.endsWith('.md') || e.name === 'index.md' || e.name === 'log.md') continue;
+        const rr = await wikiIpc({ action: 'read', path: rel });
+        if (!rr || !rr.ok) continue;
+        const text = rr.text;
+        const title = (text.match(/^title:\s*(.+)$/m) || [])[1] || e.name.replace(/\.md$/, '');
+        const type = (text.match(/^type:\s*(.+)$/m) || [])[1] || 'other';
+        const summary = (text.match(/^>\s*(.+)$/m) || [])[1] || '';
+        const links = [...text.matchAll(/\[\[([^\]]+)\]\]/g)].map(m => m[1]);
+        out.push({ name: e.name, title, type: type.trim().toLowerCase(), summary, links, text });
+      }
+      return out;
+    }
     for await (const [name, h] of dir.entries()) {
       if (h.kind === 'directory') { await readPages(h, out); continue; }
       if (!name.endsWith('.md') || name === 'index.md' || name === 'log.md') continue;
@@ -115,7 +145,7 @@
     return out;
   }
   async function listTitles() {
-    if (!state.dirHandle) return [];
+    if (state.dirHandle === null || state.dirHandle === undefined) return [];
     try { return (await readPages(await subDir(state.dirHandle, 'wiki'))).map(p => p.title); }
     catch (_) { return []; }
   }
@@ -140,6 +170,11 @@
       points: points.slice(0, 12), links, fallback: true };
   }
   async function apiPage(name, text, titles) {
+    // Tauri 下 Key 存在 Rust 配置里，现取现用，不进 localStorage
+    if (inTauri) {
+      const r = await wikiIpc({ action: 'key' });
+      state.key = (r && r.key) || '';
+    }
     const prompt = [
       '你是 wiki 整理助手。已有 wiki 页面标题：' + (titles.join('、') || '无') + '。',
       '把下面这篇 md 笔记整理成一个 wiki 页面。只输出一个 JSON 对象，格式：',
@@ -386,6 +421,7 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     modal.style.display = 'flex';
   }
   async function pickDir() {
+    if (inTauri) { bubble('请在托盘菜单→Wiki→设置中选目录'); return; }
     if (typeof window.showDirectoryPicker !== 'function') { bubble('请用 Chrome/Edge'); return; }
     try {
       const h = await window.showDirectoryPicker({ mode: 'readwrite' });
@@ -477,6 +513,13 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     graphRaf = requestAnimationFrame(drawGraph);
   }
   function openGraph() {
+    if (inTauri) {
+      // 桌面版面板不能交互，直接让系统默认程序打开落盘的 html
+      wikiIpc({ action: 'open', path: 'wiki/知识图谱.html' }).then(r => {
+        if (!r || !r.ok) bubble((r && r.error) || '打开图谱失败');
+      }).catch(() => bubble('打开图谱失败'));
+      return;
+    }
     if (!graph) buildGraphPanel();
     graph.style.display = 'block';
     state.graphOpen = true;
@@ -492,7 +535,18 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
   // ---- 初始化 ----
   injectStyle();
   buildMenu();
-  restoreDir();
+  if (!inTauri) restoreDir();
+
+  // Rust 回调：设置窗口保存配置后 / 面板启动时推送开关与目录。
+  // Tauri 下目录是相对根路径的字符串（'' 代表根），不是浏览器目录句柄。
+  window.cat.wikiConfig = cfg => {
+    if (!cfg) return;
+    state.enabled = !!cfg.enabled;
+    // Tauri 下 dirHandle 只是"根"的标记（'.'），绝对路径存在 Rust 端，不随消息传。
+    state.dirHandle = cfg.root ? '.' : '';
+    localStorage.setItem(ON_STORE, state.enabled ? '1' : '0');
+  };
+  window.cat.wikiEnabled = on => { state.enabled = !!on; };
 
   // dev 接口：不拖文件也能测（无头/控制台验证）
   if (K.dev) {

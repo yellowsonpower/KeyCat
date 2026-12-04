@@ -49,10 +49,17 @@ const IDENTIFIER: &str = "com.ellobok.keycat";
 // the WKWebView bridge the mac build uses. Recreate that shape on top of Tauri IPC so web/ stays
 // untouched. Right-clicks belong to the tray-style menu, not WebView2's own.
 const BRIDGE: &str = r#"(() => {
+  // wiki 通道要拿返回值（文件读写），所以保留 invoke 的 Promise；其它通道保持即发即忘。
   const handler = channel => ({
-    postMessage: message => window.__TAURI_INTERNALS__.invoke('host_message', { channel, message }).catch(() => {}),
+    postMessage: message => {
+      const p = window.__TAURI_INTERNALS__.invoke('host_message', { channel, message });
+      if (channel !== 'wiki') p.catch(() => {});
+      return p;
+    },
   });
-  window.webkit = { messageHandlers: { cat: handler('cat'), settings: handler('settings') } };
+  window.webkit = { messageHandlers: {
+    cat: handler('cat'), settings: handler('settings'), wiki: handler('wiki'),
+  } };
   window.addEventListener('contextmenu', event => event.preventDefault());
 })();"#;
 
@@ -112,6 +119,9 @@ struct Settings {
     sleep_after: f64,
     tune: Value,
     scale: f64,
+    // Wiki：只处理 md，Key 和落盘目录在设置窗口填，存进 store。
+    wiki_enabled: bool,
+    wiki_root: String,
 }
 
 impl Host {
@@ -145,6 +155,8 @@ impl Host {
             sleep_after: number("sleepAfter").unwrap_or(60.0),
             tune: self.store.get("tune").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})),
             scale: self.scale(),
+            wiki_enabled: self.store.get("wikiEnabled") == Some(&Value::Bool(true)),
+            wiki_root: text("wikiRoot", ""),
             coat,
         }
     }
@@ -234,6 +246,17 @@ fn on_page_ready(app: &AppHandle) {
     };
     log("page loaded");
     push_options(app);
+    // 面板加载后同步 wiki 开关/目录给 wiki.js（Key 由它按需经 IPC 取）
+    {
+        let cfg = {
+            let h = host(app);
+            json!({
+                "enabled": h.store.get("wikiEnabled") == Some(&Value::Bool(true)),
+                "root": h.store.get("wikiRoot").and_then(Value::as_str).unwrap_or(""),
+            })
+        };
+        js(app, &format!("cat.wikiConfig({cfg})"));
+    }
     if first {
         start_status_reports(app);
     }
@@ -570,12 +593,116 @@ fn update_click_target(app: &AppHandle) {
 // MARK: Bridge
 
 #[tauri::command]
-fn host_message(app: AppHandle, webview: Webview, channel: String, message: Value) {
+fn host_message(app: AppHandle, webview: Webview, channel: String, message: Value) -> Result<Value, String> {
     match (webview.label(), channel.as_str()) {
-        (PANEL, "cat") => on_cat_message(&app, &message),
-        (SETTINGS, "settings") => on_settings_message(&app, &message),
-        _ => {}
+        (PANEL, "cat") => { on_cat_message(&app, &message); Ok(Value::Null) }
+        (SETTINGS, "settings") => { on_settings_message(&app, &message); Ok(Value::Null) }
+        // wiki 配置在设置窗口填，落盘/看图在面板窗口做，都走这个 channel。
+        (SETTINGS, "wiki") => { on_wiki_config(&app, &message); Ok(Value::Null) }
+        (PANEL, "wiki") => on_wiki_action(&app, &message),
+        _ => Ok(Value::Null),
     }
+}
+
+// MARK: Wiki（md → wiki + 知识图谱）
+// 桌面版右击弹原生菜单、面板不可输入，所以 Key/目录在设置窗口填，写入交给 Rust。
+
+/// 用户在设置窗口保存的 wiki 配置：root 目录 / DeepSeek Key / 开关。
+fn on_wiki_config(app: &AppHandle, message: &Value) {
+    let mut h = host(app);
+    if let Some(root) = message.get("root").and_then(Value::as_str) {
+        h.store.set("wikiRoot", json!(root));
+    }
+    if let Some(key) = message.get("key").and_then(Value::as_str) {
+        h.store.set("wikiKey", json!(key));
+    }
+    if let Some(on) = message.get("enabled").and_then(Value::as_bool) {
+        h.store.set("wikiEnabled", json!(on));
+    }
+    let cfg = json!({
+        "enabled": h.store.get("wikiEnabled") == Some(&Value::Bool(true)),
+        "root": h.store.get("wikiRoot").and_then(Value::as_str).unwrap_or(""),
+    });
+    drop(h);
+    // 推送给面板里的 wiki.js，立即生效；Key 不推给页面（提交 API 时现取）。
+    js(app, &format!("cat.wikiConfig({cfg})"));
+}
+
+/// 面板发来的落盘动作，返回给网页（成功回 ok，失败回 error 字符串）。
+fn on_wiki_action(app: &AppHandle, message: &Value) -> Result<Value, String> {
+    let root = { host(app).store.get("wikiRoot").and_then(Value::as_str).unwrap_or("").to_string() };
+    if root.is_empty() {
+        return Err("未设置 Wiki 目录，请先在设置窗口选择".into());
+    }
+    let action = message.get("action").and_then(Value::as_str).unwrap_or("");
+    let root_path = PathBuf::from(&root);
+    match action {
+        // 写文件：path 是相对 wiki 根目录的相对路径，如 raw/sources/a.md、wiki/知识图谱.html
+        "write" => {
+            let rel = message.get("path").and_then(Value::as_str).unwrap_or("");
+            let text = message.get("text").and_then(Value::as_str).unwrap_or("");
+            let full = wiki_join(&root_path, rel)?;
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&full, text).map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
+        // 读文件：给图谱/索引重建用
+        "read" => {
+            let rel = message.get("path").and_then(Value::as_str).unwrap_or("");
+            let full = wiki_join(&root_path, rel)?;
+            let text = fs::read_to_string(&full).map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "text": text }))
+        }
+        // 列目录：返回 [{name, kind}]，供网页递归读 wiki/*.md
+        "list" => {
+            let rel = message.get("path").and_then(Value::as_str).unwrap_or("");
+            let full = wiki_join(&root_path, rel)?;
+            let mut out = Vec::new();
+            if full.is_dir() {
+                for entry in fs::read_dir(&full).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let kind = if entry.file_type().map_err(|e| e.to_string())?.is_dir() { "directory" } else { "file" };
+                    out.push(json!({ "name": entry.file_name().to_string_lossy(), "kind": kind }));
+                }
+            }
+            Ok(json!({ "ok": true, "entries": out }))
+        }
+        // 取 DeepSeek Key（页面调 API 时用，不落进 localStorage）
+        "key" => {
+            let key = { host(app).store.get("wikiKey").and_then(Value::as_str).unwrap_or("").to_string() };
+            Ok(json!({ "ok": true, "key": key }))
+        }
+        // 用系统默认程序打开落盘的图谱 html
+        "open" => {
+            let rel = message.get("path").and_then(Value::as_str).unwrap_or("wiki/知识图谱.html");
+            let full = wiki_join(&root_path, rel)?;
+            if !full.exists() {
+                return Err("知识图谱.html 还没生成，先喂一个 md".into());
+            }
+            #[cfg(windows)]
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", &full.to_string_lossy()])
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
+        _ => Err(format!("未知 wiki 动作: {action}")),
+    }
+}
+
+/// 把相对路径拼到 wiki 根目录，并挡住 .. 越界（只投影单个分量，避免写到你选的目录之外）。
+fn wiki_join(root: &std::path::Path, rel: &str) -> Result<PathBuf, String> {
+    let mut out = root.to_path_buf();
+    for part in rel.replace('\\', "/").split('/') {
+        if part.is_empty() || part == "." { continue; }
+        if part == ".." || part.contains(':') {
+            return Err("非法路径".into());
+        }
+        out.push(part);
+    }
+    Ok(out)
 }
 
 fn on_cat_message(app: &AppHandle, message: &Value) {
@@ -776,6 +903,16 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     items.push(toggle(app, "隐私模式（不显示键名）", "privacy", s.privacy)?);
     items.push(toggle(app, "鼠标穿透（点击直接落到下层窗口）", "clickThrough", s.click_through)?);
     items.push(action(app, "settings", "调节反应…")?);
+    // Wiki：接大模型 / 选目录 / 开关都在设置窗口，图谱直接用默认程序打开落盘 html。
+    let wiki_on = s.wiki_enabled;
+    let wiki_root = s.wiki_root.clone();
+    let wiki_status = if !wiki_on { "Wiki：关" } else if wiki_root.is_empty() { "Wiki：开（未选目录）" } else { "Wiki：开（已就绪）" };
+    items.push(submenu(app, wiki_status, vec![
+        note(app, "只处理 md：吃掉后整理成 wiki 并落盘"),
+        action(app, "wiki:setup", "接入大模型 / 选 Wiki 目录…")?,
+        check(app, "wiki:toggle".into(), "启用 Wiki", wiki_on)?,
+        action(app, "wiki:graph", "打开知识图谱")?,
+    ])?);
     items.push(separator(app)?);
     if DEV {
         items.push(note(app, "开机自启（开发模式不可用）")?);
@@ -836,6 +973,26 @@ fn on_menu(app: &AppHandle, id: &str) {
     } else {
         match id {
             "settings" => open_settings(app),
+            "wiki:setup" => open_settings(app),
+            "wiki:graph" => {
+                let root = { host(app).store.get("wikiRoot").and_then(Value::as_str).unwrap_or("").to_string() };
+                if root.is_empty() {
+                    log("wiki graph: no wiki dir set");
+                } else {
+                    let full = wiki_join(&PathBuf::from(&root), "wiki/知识图谱.html").unwrap_or_default();
+                    #[cfg(windows)]
+                    if full.exists() {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &full.to_string_lossy()]).spawn();
+                    }
+                }
+            }
+            "wiki:toggle" => {
+                let on = { host(app).store.get("wikiEnabled") == Some(&Value::Bool(true)) };
+                host(app).store.set("wikiEnabled", json!(!on));
+                // 同步给页面里的 wiki.js，让它立即生效
+                js(app, &format!("cat.wikiEnabled({})", !on));
+            }
             "autostart" => {
                 let on = host(app).autostart == Mode::Off;
                 set_autostart(app, if on { autostart_mode(app) } else { Mode::Off });
@@ -957,8 +1114,17 @@ fn open_settings(app: &AppHandle) {
         .initialization_script(BRIDGE)
         .on_page_load(|window, payload| {
             if payload.event() == PageLoadEvent::Finished {
-                let tune = host(window.app_handle()).settings().tune;
+                let (tune, key, root, enabled) = {
+                    let h = host(window.app_handle());
+                    let s = h.settings();
+                    let key = h.store.get("wikiKey").and_then(Value::as_str).unwrap_or("").to_string();
+                    (s.tune, key, s.wiki_root, s.wiki_enabled)
+                };
                 let _ = window.eval(format!("initTune({tune})"));
+                // 回填 wiki 配置到设置窗口（Key 只显示掩码由前端处理）
+                let _ = window.eval(format!(
+                    "initWiki({})", json!({ "key": key, "root": root, "enabled": enabled })
+                ));
             }
         })
         .build();

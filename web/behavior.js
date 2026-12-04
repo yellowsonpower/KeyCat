@@ -117,13 +117,15 @@
     // 八爪鱼：有独立鼠标手(a→L)，两只键盘手(b→R, d→M)可各按各的，抓鼠标时也不合并。
     const octo = isOcto();
     const voxel = K.currentCreatureId() === 'voxel-octopus';
-    let paw;
+    // side 必须在 if/else 之外声明：下面 S.lastPaw = side 在块外读它，
+    // 之前声明在 else 块内导致每次打字抛 ReferenceError，中断后面的 popup（按键字母不显示）。
+    let paw, side = 'R';
     if (voxel) {
       // 体素八爪鱼：7 条打字腿轮流接键，连打时此起彼伏；L 爪专职鼠标，不参与打字。
       paw = paws[VOXEL_TYPES[voxelTypeCursor % VOXEL_TYPES.length]];
       voxelTypeCursor++;
+      side = paw.side || 'R';
     } else {
-      let side;
       if (octo) side = keyboard.leftHand(code) ? 'R' : 'M';
       else { side = keyboard.leftHand(code) ? 'R' : 'L'; if (mousing(t)) side = 'R'; }
       paw = paws[side];

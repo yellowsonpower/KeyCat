@@ -311,6 +311,9 @@ fn create_panel(app: &AppHandle) -> tauri::Result<()> {
         .focused(false)
         .focusable(false)
         .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+        // 关掉 Tauri 对文件拖放的原生拦截，让 DOM 的 dragover/drop 事件能到 webview，
+        // 否则 eat-drop.js 收不到文件，桌面版就无法拖文件喂食（Windows 上必须这样）。
+        .disable_drag_drop_handler()
         .initialization_script(BRIDGE)
         .on_page_load(|window, payload| {
             if payload.event() == PageLoadEvent::Finished {

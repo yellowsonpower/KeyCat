@@ -4,6 +4,8 @@
   const { V, mix, clamp, approach, smooth } = K;
   const { camera, scene, renderer, keyboard, mouseProp } = K;
   const cat = K.creature;  // 生物接口（当前是猫，可切换为八爪鱼）；行为逻辑不变
+  // 两种八爪鱼共用同一套「三只手」行为：像素八爪鱼 octopus 与绑骨体素八爪鱼 voxel-octopus。
+  const isOcto = () => { const id = K.currentCreatureId(); return id === 'octopus' || id === 'voxel-octopus'; };
   // In dev the clock can be frozen and stepped (`cat.freeze()` / `cat.step(s)`) to film motion frame by frame.
   let frozen = null;
   const now = () => frozen ?? performance.now() / 1000;
@@ -52,6 +54,14 @@
     // 八爪鱼的第二只键盘手专用通道。猫永远不用 M，行为与原来完全一致。
     M: { side: -1, pos: V(-0.36, 0.26, 0.68), from: V(), key: null, t0: -100, dur: 0.08, down: false },
   };
+  // 体素八爪鱼专用：7 条打字腿的爪通道（VT0..VT6）。猫(仅 L/R)与像素八爪鱼(仅 L/R/M)
+  // 从不被分配到这些通道，原有行为分毫不变；只有 voxel-octopus 打字时才依次点亮它们。
+  const VOXEL_TYPES = ['VT0', 'VT1', 'VT2', 'VT3', 'VT4', 'VT5', 'VT6'];
+  VOXEL_TYPES.forEach((n, i) => {
+    const home = V(-0.52 + i * 0.3, 0.26, 0.66);   // 7 条腿沿键盘前沿散开的待机位
+    paws[n] = { channel: n, side: i < 3 ? -1 : 1, pos: home.clone(), home, from: V(), key: null, t0: -100, dur: 0.08, down: false };
+  });
+  let voxelTypeCursor = 0;   // 轮流分配游标：连续按键依次落到不同腿，制造此起彼伏
   for (const p of Object.values(paws)) { p.spring = new Spring(p.pos, 3.2, 0.78); p.last = p.pos.clone(); }
   // The tail presses the space bar: it swings over in `dur`, the key goes down when the tip lands
   // (`landAt`), and the tail hovers there a while in case more spaces follow before curling back.
@@ -105,19 +115,24 @@
     }
     // 猫：左手区键→R、右手区键→L；抓鼠标时只剩一只爪空闲，全部键挤给 R。
     // 八爪鱼：有独立鼠标手(a→L)，两只键盘手(b→R, d→M)可各按各的，抓鼠标时也不合并。
-    const octo = K.currentCreatureId() === 'octopus';
-    let side;
-    if (octo) {
-      side = keyboard.leftHand(code) ? 'R' : 'M';
+    const octo = isOcto();
+    const voxel = K.currentCreatureId() === 'voxel-octopus';
+    let paw;
+    if (voxel) {
+      // 体素八爪鱼：7 条打字腿轮流接键，连打时此起彼伏；L 爪专职鼠标，不参与打字。
+      paw = paws[VOXEL_TYPES[voxelTypeCursor % VOXEL_TYPES.length]];
+      voxelTypeCursor++;
     } else {
-      side = keyboard.leftHand(code) ? 'R' : 'L';
-      if (mousing(t)) side = 'R';
+      let side;
+      if (octo) side = keyboard.leftHand(code) ? 'R' : 'M';
+      else { side = keyboard.leftHand(code) ? 'R' : 'L'; if (mousing(t)) side = 'R'; }
+      paw = paws[side];
     }
-    const paw = paws[side];
     paw.from.copy(paw.pos);
     paw.key = k;
     paw.t0 = t;
-    paw.dur = clamp(paw.pos.distanceTo(keyboard.keyTop(k, tmp)) * 0.09, 0.05, 0.1);
+    const isVTkey = typeof paw.channel === 'string' && paw.channel.startsWith('VT');
+      paw.dur = clamp(paw.pos.distanceTo(keyboard.keyTop(k, tmp)) * 0.09, 0.05, isVTkey ? 0.18 : 0.1);
     paw.down = true;
     k.down = true;
     S.lastKey = t;
@@ -206,8 +221,11 @@
     const strikeAge = t - paw.t0;
     if (k && (paw.down || strikeAge < paw.dur + 0.06)) {
       const top = keyboard.keyTop(k, tmp2);
-      const hover = tmp.copy(top).add(V(0, 0.12, 0));
-      const press = top.clone().add(V(0, 0.07, 0));
+      // 体素八爪鱼的 7 条打字腿：加大抬起→落下幅度，触手有明显"戳"的动作。
+      // 猫/像素八爪鱼保持原来的 0.12/0.07，分毫不变。
+      const isVTpaw = typeof name === 'string' && name.startsWith('VT');
+      const hover = tmp.copy(top).add(V(0, isVTpaw ? 0.28 : 0.12, 0));
+      const press = top.clone().add(V(0, isVTpaw ? 0.04 : 0.07, 0));
       if (strikeAge < paw.dur) {
         // Lift first, then come down onto the key: the arc peaks early.
         const u = smooth(0, 1, strikeAge / paw.dur);
@@ -233,11 +251,15 @@
       // Hovers over the key it just hit, ready for the next one.
       target = keyboard.keyTop(k, tmp).add(V(0, 0.13, 0));
       hz = 5;
+    } else if (paw.home) {
+      // 体素八爪鱼的 7 条打字腿：空闲时各自回到键盘前沿的散开待机位，不蜷缩、不挤成一堆。
+      target = paw.home;
+      hz = 2.4;
     } else if (t - S.lastKey < 1.2) {
       // While typing, the free paw curls up against the side of the belly.
       // 八爪鱼：猫的"蜷到胸前"点太靠近肩部，长触手用贝塞尔去够会卷成勾状、很怪，
       // 改成像休息时一样自然垂到键盘边（不蜷缩）。猫保持原来的蜷缩动作。
-      if (K.currentCreatureId() === 'octopus') {
+      if (isOcto()) {
         const arm = cat.arms[paw.side < 0 ? 0 : 1];
         cat.attach(arm.shoulderLocal, arm.shoulder);
         target = tmp.set(arm.shoulder.x + paw.side * 0.02, 0.26, 0.68);
@@ -278,6 +300,10 @@
     updatePaw('R', paws.R, t, dt);
     // 八爪鱼的第二键盘手：猫从不分配键给 M，更新它也只是一直待机，无副作用。
     updatePaw('M', paws.M, t, dt);
+    // 体素八爪鱼的 7 条打字腿：只在它是当前生物时更新，猫/像素八爪鱼的这些爪一直待机、无副作用。
+    if (K.currentCreatureId() === 'voxel-octopus') {
+      for (const n of VOXEL_TYPES) updatePaw(n, paws[n], t, dt);
+    }
     updateTailTap(t, dt);
 
     // Excitement: how busy the last two seconds were.
@@ -499,9 +525,12 @@
       fx.sprite.material.opacity = fx.kind === 'bang' ? 1 - smooth(0.5, 1, u) : 0.9 * (1 - u);
     }
     for (const arm of cat.arms) {
-      // 八爪鱼的手用 channel 指定专属爪（a→L 鼠标、b→R、d→M）；猫无 channel，沿用原来的按 s 分配。
+      // 八爪鱼的手用 channel 指定专属爪；猫无 channel，沿用原来的按 s 分配。
       const paw = arm.channel ? paws[arm.channel] : (arm.s < 0 ? paws.L : paws.R);
-      cat.updateArm(arm, paw.pos);
+      // 第三参数 active 只有体素八爪鱼的 updateArm 会读（用于触发 IK 抓取）；
+      // 猫/像素八爪鱼的 updateArm 只收 2 参，传了也会被忽略，行为不变。
+      const voxel = K.currentCreatureId() === 'voxel-octopus';
+      cat.updateArm(arm, paw.pos, voxel ? !!(paw.key || (arm.channel === 'L' && mousing(t))) : undefined);
     }
 
     for (let i = popups.length - 1; i >= 0; i--) {
@@ -671,9 +700,12 @@
   if (K.dev) {
     window.addEventListener('keydown', e => {
       if (e.repeat) return;
-      // dev 专用：按 T 在猫/八爪鱼之间切换，方便验证接口层（正式模式不受影响）。
-      if (e.code === 'KeyT') window.cat.setCreature(K.currentCreatureId() === 'cat' ? 'octopus' : 'cat');
-      else key(e.code, true);
+      // dev 专用：按 T 在猫/像素八爪鱼/体素八爪鱼之间循环，方便验证接口层（正式模式不受影响）。
+      if (e.code === 'KeyT') {
+        const order = ['cat', 'octopus', 'voxel-octopus'];
+        const i = order.indexOf(K.currentCreatureId());
+        window.cat.setCreature(order[(i + 1) % order.length]);
+      } else key(e.code, true);
     });
     window.addEventListener('keyup', e => key(e.code, false));
   }

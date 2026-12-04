@@ -121,12 +121,15 @@ const K = {};
     pxBtn.onclick = () => { K.setPixelEdges(!K.getPixelEdges()); syncPx(); };
     syncPx();
 
-    // 生物切换按钮：猫 <-> 八爪鱼，方便直接看八爪鱼的锯齿效果。
+    // 生物切换按钮：猫 → 像素八爪鱼 → 体素八爪鱼（绑骨），循环，方便逐个看效果。
+    const CR_ORDER = ['cat', 'octopus', 'voxel-octopus'];
+    const CR_LABEL = { cat: '猫', octopus: '像素八爪鱼', 'voxel-octopus': '体素八爪鱼' };
     const crBtn = document.createElement('button');
     crBtn.style.cssText = btnStyle;
-    const syncCr = () => { crBtn.textContent = '生物：' + (K.currentCreatureId() === 'octopus' ? '八爪鱼' : '猫'); };
+    const syncCr = () => { crBtn.textContent = '生物：' + (CR_LABEL[K.currentCreatureId()] || '猫'); };
     crBtn.onclick = () => {
-      window.cat.setCreature(K.currentCreatureId() === 'octopus' ? 'cat' : 'octopus');
+      const i = CR_ORDER.indexOf(K.currentCreatureId());
+      window.cat.setCreature(CR_ORDER[(i + 1) % CR_ORDER.length]);
       syncCr();
     };
 
@@ -170,11 +173,12 @@ const K = {};
     bar.append(topRow, colorWrap);
     document.body.appendChild(bar);
 
-    // 启动完成后同步一次生物文字；若带 ?creature=octopus 则默认切到八爪鱼。
+    // 启动完成后同步一次生物文字；?creature=cat|octopus|voxel-octopus 可指定默认生物。
+    // 体素八爪鱼的 GLB 异步解析，加载完成前注册已发生、setCreature 可用，这里照常切换。
     // 延后到宏任务末尾，确保所有脚本（含 behavior.js）都已执行完。
     setTimeout(() => {
       const want = new URLSearchParams(location.search).get('creature');
-      if (want === 'octopus' || want === 'cat') window.cat.setCreature(want);
+      if (CR_ORDER.includes(want)) window.cat.setCreature(want);
       syncCr();
     }, 100);
   }

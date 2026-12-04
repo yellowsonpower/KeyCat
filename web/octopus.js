@@ -121,10 +121,76 @@
     arc.position.z = 0.004;
     arc.visible = false;
     arc.renderOrder = 13;
-    g.add(iris, pupil, shine, arc);
+    // 用力排便表情：像素方块拼出的 > (左眼) / < (右眼)，平时隐藏。
+    // 用深色瞳孔材质，不参与换色；renderOrder 高于闭眼横线。
+    const strainEye = new THREE.Group();
+    const arrow = s < 0 ? 1 : -1;   // 左眼尖朝内(右)，右眼尖朝内(左)，形成 >  <
+    const seg = 0.048;
+    for (const [dx, dy] of [[-0.06, 0.06], [-0.02, 0.02], [0.02, 0], [-0.02, -0.02], [-0.06, -0.06]]) {
+      const b = new THREE.Mesh(new THREE.PlaneGeometry(seg, seg), pupilMat);
+      b.position.set(arrow * dx, dy, 0.006);
+      b.renderOrder = 14;
+      strainEye.add(b);
+    }
+    strainEye.visible = false;
+    g.add(iris, pupil, shine, arc, strainEye);
     head.add(g);
-    return { s, group: g, iris, pupil, shine, arc };
+    return { s, group: g, iris, pupil, shine, arc, strainEye };
   });
+
+  // ---- 嘴巴：深色口腔 + 章鱼粉舌头（canvas 像素贴图）；咀嚼时是 ~~ 波浪线。平时完全隐藏 ----
+  // 用 64px 低分辨率画布逐像素画，最近邻放大出硬边像素块；关深度测试，挂在 head 下随头转动。
+  const mouthY = -0.17;
+  const mouth = new THREE.Group();
+  mouth.position.set(0, mouthY, R.z * Math.sqrt(Math.max(0, 1 - (mouthY / R.y) ** 2)) + 0.012);
+  // 口腔贴图：深色圆口 #8a2c5e + 描边 #4d1738，底部一个章鱼粉 #f29ac6 的半圆舌头
+  function paintMouth(g) {
+    const N = 64, CX = 32, CY = 32, Rm = 30;
+    g.imageSmoothingEnabled = false;
+    g.clearRect(0, 0, N, N);
+    const put = (x, y, col) => { g.fillStyle = col; g.fillRect(x, y, 1, 1); };
+    // 圆口：描边 + 深色内部
+    for (let y = -Rm - 1; y <= Rm + 1; y++) for (let x = -Rm - 1; x <= Rm + 1; x++) {
+      const d = Math.hypot(x, y);
+      if (d <= Rm + 1) put(CX + x, CY + y, '#71315a');
+      if (d <= Rm) put(CX + x, CY + y, '#c25c93');
+    }
+    // 舌头：修正1 —— 严格裁在嘴巴圆内，两侧不冒角，底部填到嘴巴下沿
+    const tr = 23, ty = CY + 27;
+    for (let sy = CY - Rm; sy <= CY + Rm; sy++) for (let x = -Rm; x <= Rm; x++) {
+      if (x * x + (sy - CY) * (sy - CY) > (Rm - 1) * (Rm - 1)) continue;  // 必须在嘴巴内
+      const dy = sy - ty;
+      if (dy > 0) continue;                                                // 只取舌头圆心以上
+      if (x * x + dy * dy > tr * tr) continue;                            // 舌头圆内
+      put(CX + x, sy, '#f29ac6');
+    }
+  }
+  function pixelTexture(paint, n) {
+    const c = document.createElement('canvas'); c.width = c.height = n;
+    const g = c.getContext('2d'); paint(g);
+    const tex = new THREE.CanvasTexture(c);
+    tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+    return tex;
+  }
+  const mouthFace = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.43, 0.43),
+    new THREE.MeshBasicMaterial({ map: pixelTexture(paintMouth, 64), transparent: true, depthTest: false })
+  );
+  mouthFace.renderOrder = 15;                  // 高于眼睛层(10-14)
+  // ~~ 波浪嘴：6 个小方块拼成一条起伏的波浪线，咀嚼时上下起伏像 ~~ 在动
+  const waveMat = eyeMat(PUPIL);
+  const wave = [];
+  for (let i = 0; i < 6; i++) {
+    const b = new THREE.Mesh(new THREE.PlaneGeometry(0.055, 0.03), waveMat);
+    b.position.set(-0.125 + i * 0.05, 0, 0.003);
+    b.renderOrder = 18;
+    wave.push(b);
+  }
+  mouth.add(mouthFace, ...wave);
+  mouth.visible = false;                       // 平时完全隐藏，吃东西才出现
+  head.add(mouth);
+  let eatOpen = 0;                             // 张嘴/抬头程度 0..1，由 eat-drop.js 驱动
+  let chew = 0;                                // 咀嚼波浪相位，由 eat-drop.js 驱动
 
   // 腮红材质：behavior 会改 opacity（八爪鱼默认不显示，留接口）
   const blushMat = new THREE.MeshBasicMaterial({ color: '#f08a8a', transparent: true, opacity: 0, depthTest: false });
@@ -257,13 +323,20 @@
   const aP = V(), bP = V(), cP = V(), dP = V(), eP = V(), bezP = V();
   const pts = [], T = V(), N = V(), B = V(), tmp = V();
 
+  // 排便用力程度 0..1：由 eat-drop.js 驱动。用力时触手收拢绷紧+高频发抖，眼睛切换 >< 。
+  // 只影响"手"以外的自然触手；正在按键/抓鼠标的手靠贝塞尔反向抵消，保持落点不变。
+  let strain = 0;
+
   // 触手局部中心线（相对 body）。pawTarget/pawBlend：当该触手是"手"时，向目标弯曲。
   function tentaclePoint(t, i, time, handWorld, handBlend, out) {
     const baseAng = i === LEFT_INDEX ? LEFT_ANG : i / TENT * Math.PI * 2;
     const sway = 0.2 * Math.sin(time * 1.7 + i * 0.9) * t;
-    const ang = baseAng + sway;
-    const reach = 0.34 + 1.05 * t;
-    let y = BODY_H - 0.34 - 1.05 * t;
+    // 排便用力：高频小幅发抖 + 整体收拢绷紧。手触手会被后面的贝塞尔覆盖，落点不受影响。
+    const tremble = strain * 0.07 * Math.sin(time * 28 + i * 1.7) * t;
+    const ang = baseAng + sway + tremble;
+    const squeeze = 1 - 0.42 * strain;                 // 外伸与下垂都缩短：腿蜷向身体
+    const reach = (0.34 + 1.05 * t) * squeeze;
+    let y = BODY_H - 0.34 - 1.05 * t * squeeze;
     const curl = Math.max(0, (t - 0.7) / 0.3);
     y += 0.55 * curl * curl;
     // 局部坐标（body 的原点在桌面）
@@ -404,6 +477,35 @@
         }
       }
     }
+
+    // 排便用力表情：本函数在 behavior 覆盖眼睛之后调用，是安全覆盖点。
+    // 用力时收住眼睛（保持镇定不眨），把 >< 方块显示出来并藏起瞳孔/闭眼线；放松时还原。
+    const pushing = strain > 0.15;
+    for (const e of eyes) {
+      e.strainEye.visible = pushing;
+      if (pushing) {
+        e.iris.visible = e.pupil.visible = e.shine.visible = false;
+        e.arc.visible = false;
+      }
+    }
+
+    // 吃东西：抬头 + 张嘴 + ~~ 波浪咀嚼（同样在 behavior 覆盖 headPivot.rotation 之后叠加，安全）。
+    // 平时整组隐藏；只有 eatOpen>0 才出现。接近时张嘴露粉红口腔，吞下后收成波浪线嚼动。
+    mouth.visible = eatOpen > 0.001;
+    if (mouth.visible) {
+      headPivot.rotation.x -= eatOpen * 0.26;                  // 仰头迎接文件
+      const gape = 0.25 + eatOpen * 1.05;                      // 0.25闭 → 1.3张(大圆口)
+      mouth.scale.set(gape, gape, 1);                          // x/y 等比缩放，张大后仍是正圆
+      // 咀嚼波浪：吞下后 chew>0，口腔收起露出 ~~ 波浪；波浪按相位上下起伏
+      const chewing = chew > 0;
+      mouthFace.visible = !chewing;                            // 张嘴时显示口腔，嚼时收起
+      for (let i = 0; i < wave.length; i++) {
+        wave[i].visible = chewing;
+        // 相邻方块上下错开成 ~ 形，整体随 chew 相位起伏
+        const shape = (i % 2 ? 1 : -1) * 0.022;
+        wave[i].position.y = shape + Math.sin(chew * 6 + i * 0.9) * 0.018;
+      }
+    }
   }
 
   // petMeshes / dragMeshes：与猫一致的命中区接口
@@ -419,6 +521,9 @@
     bend, bendBody, attach, placeHead, placeCollar,
     tailTip, petMeshes, dragMeshes,
     updateArm, updateTail, setLook, look,
+    setStrain: v => { strain = clamp(v, 0, 1); },  // 排便用力程度，由 eat-drop.js 驱动
+    setEat: v => { eatOpen = clamp(v, 0, 1); },    // 吃东西抬头张嘴程度，由 eat-drop.js 驱动
+    setChew: v => { chew = v; },                   // 咀嚼咬合相位，由 eat-drop.js 驱动
     squintOnCurious: true,  // 好奇时眯眼（近视使劲看清），不沿用猫的瞪大圆眼
   });
 

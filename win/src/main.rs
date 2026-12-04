@@ -669,10 +669,11 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         (h.settings(), h.hook_ready, h.autostart)
     };
     let coat = s.coat.as_str();
-    // 生物切换：猫 / 像素八爪鱼，选择由 set:creature=... 存进 store 并推送到页面。
+    // 生物切换：猫 / 像素八爪鱼 / 体素八爪鱼（绑骨），选择由 set:creature=... 存进 store 并推送到页面。
     let mut items = vec![submenu(app, "生物", choice(app, "creature", &json!(s.creature), &[
         ("猫咪", json!("cat")),
         ("像素八爪鱼", json!("octopus")),
+        ("体素八爪鱼", json!("voxel-octopus")),
     ])?)?];
     // 八爪鱼配色：原生菜单没有滑块，用离散档位逼近色相滑动（每 30° 一档）+ 明暗四档。
     // 选中项存进 store（set:octoHue=... / set:octoLight=...），重启后保持。

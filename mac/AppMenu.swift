@@ -45,8 +45,8 @@ extension AppDelegate {
     }
 
     func buildMenu(_ menu: NSMenu) {
-        // 生物切换：猫 / 像素八爪鱼。选择会记住，并在下次启动时恢复。
-        menu.addItem(submenu("生物", [("猫咪", "cat"), ("像素八爪鱼", "octopus")], selected: creature) {
+        // 生物切换：猫 / 像素八爪鱼 / 体素八爪鱼（绑骨）。选择会记住，并在下次启动时恢复。
+        menu.addItem(submenu("生物", [("猫咪", "cat"), ("像素八爪鱼", "octopus"), ("体素八爪鱼", "voxel-octopus")], selected: creature) {
             $0.creature = $1
             $0.updateStatusTitle()
         })

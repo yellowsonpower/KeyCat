@@ -317,7 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKScri
     }
 
     func updateStatusTitle() {
-        let icon = creature == "octopus" ? "🐙" : "🐈‍⬛"
+        let icon = creature == "octopus" ? "🐙" : creature == "voxel-octopus" ? "🟪" : "🐈‍⬛"
         statusItem?.button?.title = keyboardAllowed ? icon : icon + "⚠️"
     }
 

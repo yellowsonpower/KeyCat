@@ -158,6 +158,24 @@
     }
   }).catch(() => {});
 
+  // 拖文件喂食：eat-drop.js 的 drop 监听在 iframe 内部 window 上，只有文件正好落在
+  // iframe 区域才触发。用户拖到展示页其它位置时事件会丢，这里在父页面拦截并转发进 iframe。
+  // dragover 必须 preventDefault 才会允许 drop；坐标换算成 iframe 内坐标，文件才能飞向头部。
+  const relayDrop = e => {
+    e.preventDefault();
+    const cw = frame.contentWindow;
+    if (!cw) return;
+    const r = frame.getBoundingClientRect();
+    cw.dispatchEvent(new DragEvent(e.type, {
+      dataTransfer: e.dataTransfer,
+      clientX: e.clientX - r.left,
+      clientY: e.clientY - r.top,
+      bubbles: true, cancelable: true
+    }));
+  };
+  addEventListener('dragover', relayDrop);
+  addEventListener('drop', relayDrop);
+
   // iframe 与本页面同源，加载后把默认生物设成八爪鱼（本项目卖点）。
   frame.addEventListener('load', () => {
     const c = cat();

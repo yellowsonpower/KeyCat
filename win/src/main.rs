@@ -682,10 +682,13 @@ fn on_wiki_action(app: &AppHandle, message: &Value) -> Result<Value, String> {
                 return Err("知识图谱.html 还没生成，先喂一个 md".into());
             }
             #[cfg(windows)]
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", &full.to_string_lossy()])
-                .spawn()
-                .map_err(|e| e.to_string())?;
+            {
+                let path_text = full.to_string_lossy().to_string();
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", path_text.as_str()])
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
             Ok(json!({ "ok": true }))
         }
         _ => Err(format!("未知 wiki 动作: {action}")),
@@ -908,7 +911,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let wiki_root = s.wiki_root.clone();
     let wiki_status = if !wiki_on { "Wiki：关" } else if wiki_root.is_empty() { "Wiki：开（未选目录）" } else { "Wiki：开（已就绪）" };
     items.push(submenu(app, wiki_status, vec![
-        note(app, "只处理 md：吃掉后整理成 wiki 并落盘"),
+        note(app, "只处理 md：吃掉后整理成 wiki 并落盘")?,
         action(app, "wiki:setup", "接入大模型 / 选 Wiki 目录…")?,
         check(app, "wiki:toggle".into(), "启用 Wiki", wiki_on)?,
         action(app, "wiki:graph", "打开知识图谱")?,
@@ -981,9 +984,12 @@ fn on_menu(app: &AppHandle, id: &str) {
                 } else {
                     let full = wiki_join(&PathBuf::from(&root), "wiki/知识图谱.html").unwrap_or_default();
                     #[cfg(windows)]
-                    if full.exists() {
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", &full.to_string_lossy()]).spawn();
+                    {
+                        if full.exists() {
+                            let path_text = full.to_string_lossy().to_string();
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "start", "", path_text.as_str()]).spawn();
+                        }
                     }
                 }
             }

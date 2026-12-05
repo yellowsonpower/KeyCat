@@ -191,28 +191,38 @@ document.getElementById('wiki-test').addEventListener('click', async () => {
   const out = document.getElementById('wiki-test-result');
   const mode = wikiMode();
   out.textContent = '测试中…'; out.style.color = '';
+  // 桌面端本地模型走 Rust 原生 HTTP 代理（绕开 WebView2 的 CORS），网页端照旧 fetch。
+  const postTest = async (url, body, headers) => {
+    if (window.webkit?.messageHandlers?.wiki && url.indexOf('localhost:11434') !== -1) {
+      const r = await wikiSend({ action: 'localChat', url, body });
+      if (!r || !r.ok) throw new Error('HTTP ' + ((r && r.status) || 0));
+      return r.status;
+    }
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    return res.status;
+  };
   try {
     if (mode === 'local') {
       const model = document.getElementById('wiki-local-model').value.trim() || 'deepseek-r1:7b';
-      const res = await fetch('http://localhost:11434/v1/chat/completions', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
-      });
-      if (res.ok) { out.textContent = '本地模型连接成功（' + model + '）'; out.style.color = '#7c8'; }
-      else { let d = ''; try { d = (await res.json()).error?.message || ''; } catch (_) {}
-        out.textContent = '本地模型 HTTP ' + res.status + (d ? '：' + d : ''); out.style.color = '#e88'; }
+      try {
+        await postTest('http://localhost:11434/v1/chat/completions',
+          { model, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 },
+          { 'Content-Type': 'application/json' });
+        out.textContent = '本地模型连接成功（' + model + '）'; out.style.color = '#7c8';
+      } catch (e) {
+        out.textContent = '连不上 Ollama，请先启动服务：' + (e.message || e); out.style.color = '#e88';
+      }
     } else {
       const key = document.getElementById('wiki-key').value.trim();
       if (!key) { out.textContent = '请先填 Key'; out.style.color = '#e88'; return; }
-      const res = await fetch('https://api.deepseek.com/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-        body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
-      });
-      if (res.ok) { out.textContent = '连接成功，Key 可用'; out.style.color = '#7c8'; }
-      else if (res.status === 401) { out.textContent = 'Key 无效或已过期（401）'; out.style.color = '#e88'; }
-      else if (res.status === 402 || res.status === 429) { out.textContent = '额度不足或请求超限（' + res.status + '）'; out.style.color = '#e88'; }
-      else { out.textContent = '连接失败 HTTP ' + res.status; out.style.color = '#e88'; }
+      try {
+        await postTest('https://api.deepseek.com/chat/completions',
+          { model: 'deepseek-chat', messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 },
+          { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key });
+        out.textContent = '连接成功，Key 可用'; out.style.color = '#7c8';
+      } catch (e) {
+        out.textContent = '连不上服务器，检查网络：' + (e.message || e); out.style.color = '#e88';
+      }
     }
   } catch (e) {
     out.textContent = (mode === 'local' ? '连不上 Ollama，请先启动服务：' : '连不上服务器，检查网络：') + (e.message || e);

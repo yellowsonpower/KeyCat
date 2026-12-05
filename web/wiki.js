@@ -217,38 +217,48 @@
     if (mode === 'local') {
       const model = (localModel || '').trim() || 'deepseek-r1:7b';
       try {
-        const res = await fetch(LOCAL_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
-        });
-        if (res.ok) return { ok: true, msg: '本地模型连接成功（' + model + '）' };
-        let detail = '';
-        try { const d = await res.json(); detail = (d.error && d.error.message) || ''; } catch (_) {}
-        return { ok: false, msg: '本地模型返回 HTTP ' + res.status + (detail ? '：' + detail : '') };
+        await postChat(LOCAL_URL,
+          { model, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 },
+          { 'Content-Type': 'application/json' });
+        return { ok: true, msg: '本地模型连接成功（' + model + '）' };
       } catch (e) {
-        return { ok: false, msg: '连不上 Ollama，请先启动服务：' + (e.message || e) };
+        const st = e.status ? ' HTTP ' + e.status : '';
+        return { ok: false, msg: '连不上 Ollama，请先启动服务：' + (e.message || e) + st };
       }
     }
     key = (key || '').trim();
     if (!key) return { ok: false, msg: '请先填 Key' };
     try {
-      const res = await fetch(API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-        body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
-      });
-      if (res.ok) return { ok: true, msg: '连接成功，Key 可用' };
-      let detail = '';
-      try { const d = await res.json(); detail = (d.error && d.error.message) || ''; } catch (_) {}
-      if (res.status === 401) return { ok: false, msg: 'Key 无效或已过期（401）' };
-      if (res.status === 402 || res.status === 429) return { ok: false, msg: '额度不足或请求超限（' + res.status + '）' };
-      return { ok: false, msg: 'HTTP ' + res.status + (detail ? '：' + detail : '') };
+      await postChat(API_URL,
+        { model: MODEL, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 },
+        { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key });
+      return { ok: true, msg: '连接成功，Key 可用' };
     } catch (e) {
+      if (e.status === 401) return { ok: false, msg: 'Key 无效或已过期（401）' };
+      if (e.status === 402 || e.status === 429) return { ok: false, msg: '额度不足或请求超限（' + e.status + '）' };
       return { ok: false, msg: '连不上服务器，检查网络：' + (e.message || e) };
     }
   }
   const probeKey = key => probeConnection('api', key); // 兼容旧 dev 接口
+
+  // 统一 POST：桌面版本地模型走 Rust 原生 HTTP 代理（绕开 WebView2 的 CORS），网页/API 模式照旧 fetch。
+  // 返回 {ok,status,data}；data 是解析后的 JSON 或 null。
+  async function postChat(url, body, headers) {
+    if (inTauri && url === LOCAL_URL) {
+      const r = await wikiIpc({ action: 'localChat', url, body });
+      if (!r || !r.ok) throw new Error('HTTP ' + ((r && r.status) || 0));
+      return { ok: true, status: r.status, data: JSON.parse(r.body) };
+    }
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      let detail = '';
+      try { const d = await res.json(); detail = (d.error && d.error.message) || ''; } catch (_) {}
+      const err = new Error('HTTP ' + res.status + (detail ? '：' + detail : ''));
+      err.status = res.status;
+      throw err;
+    }
+    return { ok: true, status: res.status, data: await res.json() };
+  }
 
   // 把一条 API 返回的对象规范成页面；type/数组做防御，避免脏数据落盘
   function normPage(obj, name) {
@@ -304,9 +314,7 @@
     };
     // response_format 仅 API 模式用：Ollama 各版本对 json_object 支持不一，本地靠 parseModelJson 兜底。
     if (!c.local) body.response_format = { type: 'json_object' };
-    const res = await fetch(c.url, { method: 'POST', headers, body: JSON.stringify(body) });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
+    const { data } = await postChat(c.url, body, headers);
     const obj = parseModelJson(data.choices[0].message.content);
     // 新词元返回 {pages:[...]}；旧词元返回单页对象，包成数组保持兼容。
     const arr = Array.isArray(obj.pages) ? obj.pages : [obj];

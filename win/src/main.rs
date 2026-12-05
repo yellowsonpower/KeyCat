@@ -52,6 +52,10 @@ const BRIDGE: &str = r#"(() => {
   // wiki 通道要拿返回值（文件读写），所以保留 invoke 的 Promise；其它通道保持即发即忘。
   const handler = channel => ({
     postMessage: message => {
+      // 本地模型请求交给 Rust 原生 HTTP 客户端，绕开 WebView2 对 localhost 的 CORS 限制；用户零配置。
+      if (channel === 'wiki' && message && message.action === 'localChat') {
+        return window.__TAURI_INTERNALS__.invoke('wiki_local_chat', { payload: message });
+      }
       const p = window.__TAURI_INTERNALS__.invoke('host_message', { channel, message });
       if (channel !== 'wiki') p.catch(() => {});
       return p;
@@ -594,6 +598,25 @@ fn update_click_target(app: &AppHandle) {
 }
 
 // MARK: Bridge
+
+/// 桌面版本地模型代理：WebView2 以 http://tauri.localhost 发的 fetch 会被 Ollama 的 CORS 拒绝，
+/// 改由 Rust 侧发原生 HTTP 请求，用户无需配置 OLLAMA_ORIGINS。仅放行本机地址，避免被当成开放代理。
+#[tauri::command]
+async fn wiki_local_chat(payload: Value) -> Result<Value, String> {
+    let url = payload.get("url").and_then(Value::as_str).unwrap_or("");
+    let host = url.strip_prefix("http://").unwrap_or("")
+        .split(|c| c == '/' || c == ':').next().unwrap_or("");
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
+        return Err("本地代理只允许访问本机（localhost/127.0.0.1）".into());
+    }
+    let body = payload.get("body").cloned().unwrap_or(json!({}));
+    let client = tauri_plugin_http::reqwest::Client::new();
+    let res = client.post(url).json(&body).send().await.map_err(|e| e.to_string())?;
+    let status = res.status().as_u16();
+    let ok = res.status().is_success();
+    let text = res.text().await.map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": ok, "status": status, "body": text }))
+}
 
 #[tauri::command]
 fn host_message(app: AppHandle, webview: Webview, channel: String, message: Value) -> Result<Value, String> {
@@ -1347,7 +1370,8 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![host_message])
+        .plugin(tauri_plugin_http::init())
+        .invoke_handler(tauri::generate_handler![host_message, wiki_local_chat])
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
         .setup(|app| Ok(setup(app.handle())?))
         .build(tauri::generate_context!())

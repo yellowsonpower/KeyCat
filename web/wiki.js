@@ -6,8 +6,11 @@
   const KEY_STORE = 'keycat.wiki.key';        // localStorage: DeepSeek API Key
   const ON_STORE = 'keycat.wiki.enabled';     // localStorage: Wiki 功能开关
   const PROMPT_STORE = 'keycat.wiki.sysprompt'; // localStorage: 用户可编辑的系统词元
+  const MODE_STORE = 'keycat.wiki.mode';      // localStorage: 'api' | 'local'
+  const LOCAL_MODEL_STORE = 'keycat.wiki.localModel'; // localStorage: Ollama 模型名
   const MODEL = 'deepseek-chat';
   const API_URL = 'https://api.deepseek.com/chat/completions';
+  const LOCAL_URL = 'http://localhost:11434/v1/chat/completions'; // Ollama 的 OpenAI 兼容端点
   const inTauri = typeof window.__TAURI_INTERNALS__ !== 'undefined';
 
   // 默认系统词元：一篇 md 拆成多个 wiki 页面，页面之间互相链接，图谱才能长成网。
@@ -26,9 +29,17 @@
     key: localStorage.getItem(KEY_STORE) || '',
     enabled: localStorage.getItem(ON_STORE) === '1',
     sysprompt: localStorage.getItem(PROMPT_STORE) || DEFAULT_PROMPT,
+    mode: localStorage.getItem(MODE_STORE) || 'api',       // 'api' = DeepSeek, 'local' = Ollama
+    localModel: localStorage.getItem(LOCAL_MODEL_STORE) || 'deepseek-r1:7b',
     dirHandle: null,        // FileSystemDirectoryHandle，存 IndexedDB
     graphOpen: false,
   };
+  // 当前模式对应的调用参数。本地模式无需 Key，端点指向本机 Ollama。
+  function conn() {
+    return state.mode === 'local'
+      ? { url: LOCAL_URL, model: state.localModel, key: '', local: true }
+      : { url: API_URL, model: MODEL, key: state.key, local: false };
+  }
   const active = () => typeof K.currentCreatureId === 'function' && K.currentCreatureId() === 'octopus';
 
   // ---- IndexedDB：只存目录句柄（FileSystemHandle 可结构化克隆，不能存 localStorage）----
@@ -200,9 +211,25 @@
     pages[0].links = pages.slice(1).map(p => p.title);
     return pages;
   }
-  // 测试 Key 能否调通 DeepSeek：发一条极简请求，返回 {ok, msg}。
+  // 测试连接：API 模式测 Key，本地模式测 Ollama 端点。返回 {ok, msg}。
   // 网页/桌面都用前端直连（桌面 CSP 为 null），不进 Rust，改动最小。
-  async function probeKey(key) {
+  async function probeConnection(mode, key, localModel) {
+    if (mode === 'local') {
+      const model = (localModel || '').trim() || 'deepseek-r1:7b';
+      try {
+        const res = await fetch(LOCAL_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
+        });
+        if (res.ok) return { ok: true, msg: '本地模型连接成功（' + model + '）' };
+        let detail = '';
+        try { const d = await res.json(); detail = (d.error && d.error.message) || ''; } catch (_) {}
+        return { ok: false, msg: '本地模型返回 HTTP ' + res.status + (detail ? '：' + detail : '') };
+      } catch (e) {
+        return { ok: false, msg: '连不上 Ollama，请先启动服务：' + (e.message || e) };
+      }
+    }
     key = (key || '').trim();
     if (!key) return { ok: false, msg: '请先填 Key' };
     try {
@@ -221,6 +248,7 @@
       return { ok: false, msg: '连不上服务器，检查网络：' + (e.message || e) };
     }
   }
+  const probeKey = key => probeConnection('api', key); // 兼容旧 dev 接口
 
   // 把一条 API 返回的对象规范成页面；type/数组做防御，避免脏数据落盘
   function normPage(obj, name) {
@@ -233,13 +261,29 @@
       fallback: false,
     };
   }
+  // 剥掉 R1 的 <think>…</think> 思考块，再容错抠出 JSON 对象。
+  // 小模型偶尔输出 ```json 包裹或前后带解释文字，这里统一兜底。
+  function parseModelJson(content) {
+    let s = String(content || '').trim();
+    s = s.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();          // R1 思考块
+    s = s.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim(); // 代码围栏
+    try { return JSON.parse(s); } catch (_) { /* 往下走容错 */ }
+    const m = s.match(/\{[\s\S]*\}/);                                // 抠第一个 {...}
+    if (m) { try { return JSON.parse(m[0]); } catch (_) {} }
+    throw new Error('模型返回内容不是合法 JSON');
+  }
   async function apiPages(name, text, titles) {
-    // Tauri 下 Key 存在 Rust 配置里，现取现用，不进 localStorage
+    // Tauri 下配置存在 Rust 里，现取现用，不进 localStorage（Key 与模式都取）
     if (inTauri) {
-      const r = await wikiIpc({ action: 'key' });
-      state.key = (r && r.key) || '';
+      const r = await wikiIpc({ action: 'config' });
+      if (r) {
+        state.key = r.key || '';
+        if (r.mode) state.mode = r.mode;
+        if (r.localModel) state.localModel = r.localModel;
+      }
     }
-    if (!state.key) throw new Error('no key');
+    const c = conn();
+    if (!c.local && !c.key) throw new Error('no key');
     // 桌面版词元也存在 Rust 配置里，现取现用；网页版用本地已加载的。
     let sys = state.sysprompt || DEFAULT_PROMPT;
     if (inTauri) {
@@ -251,19 +295,19 @@
       '已有 wiki 页面标题：' + (titles.join('、') || '无') + '。',
       '笔记内容：\n' + text.slice(0, 10000),
     ].join('\n');
-    const res = await fetch(API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + state.key },
-      body: JSON.stringify({
-        model: MODEL,
-        messages: [{ role: 'system', content: sys }, { role: 'user', content: userMsg }],
-        temperature: 0.3,
-        response_format: { type: 'json_object' },
-      }),
-    });
+    const headers = { 'Content-Type': 'application/json' };
+    if (!c.local) headers.Authorization = 'Bearer ' + c.key;
+    const body = {
+      model: c.model,
+      messages: [{ role: 'system', content: sys }, { role: 'user', content: userMsg }],
+      temperature: 0.3,
+    };
+    // response_format 仅 API 模式用：Ollama 各版本对 json_object 支持不一，本地靠 parseModelJson 兜底。
+    if (!c.local) body.response_format = { type: 'json_object' };
+    const res = await fetch(c.url, { method: 'POST', headers, body: JSON.stringify(body) });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
-    const obj = JSON.parse(data.choices[0].message.content);
+    const obj = parseModelJson(data.choices[0].message.content);
     // 新词元返回 {pages:[...]}；旧词元返回单页对象，包成数组保持兼容。
     const arr = Array.isArray(obj.pages) ? obj.pages : [obj];
     const pages = arr.slice(0, 8).map(p => normPage(p && typeof p === 'object' ? p : {}, name));
@@ -447,7 +491,7 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
       menu.appendChild(d);
     }
     function sep() { const d = document.createElement('div'); d.className = 'sep'; menu.appendChild(d); }
-    item('接入大模型（DeepSeek Key）', openKeyModal);
+    item('接入大模型（本地 / DeepSeek）', openKeyModal);
     item('编辑系统词元', openPromptModal);
     item('选择 Wiki 目录', pickDir);
     sep();
@@ -460,13 +504,15 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     sep();
     const s = document.createElement('div');
     s.className = 'status';
-    s.textContent = 'Key ' + (state.key ? '✓' : '×') + '　目录 ' + (state.dirHandle ? '✓' : '×');
+    const statusText = () => '模式 ' + (state.mode === 'local' ? '本地' : 'API') +
+      '　Key ' + (state.mode === 'local' ? '-' : (state.key ? '✓' : '×')) + '　目录 ' + (state.dirHandle ? '✓' : '×');
+    s.textContent = statusText();
     menu.appendChild(s);
     if (!inTauri) {
       window.addEventListener('contextmenu', e => {
         if (!active()) return;
         e.preventDefault();
-        s.textContent = 'Key ' + (state.key ? '✓' : '×') + '　目录 ' + (state.dirHandle ? '✓' : '×');
+        s.textContent = statusText();
         menu.style.left = Math.min(e.clientX, innerWidth - 210) + 'px';
         menu.style.top = Math.min(e.clientY, innerHeight - 200) + 'px';
         menu.style.display = 'block';
@@ -475,34 +521,65 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     }
   }
   function openKeyModal() {
+    if (inTauri) { bubble('请在托盘菜单→Wiki→设置中切换本地/API 模式'); return; }
     if (!modal) {
       modal = document.createElement('div');
       modal.id = 'wiki-modal';
-      modal.innerHTML = '<div class="box"><b>接入 DeepSeek</b><div>填入 API Key（只存本机浏览器，不上传）：</div>' +
-        '<input id="wiki-key-input" type="password" placeholder="sk-..."><div>' +
-        '<button id="wiki-key-test">测试连接</button><button id="wiki-key-save">保存并启动</button><button id="wiki-key-cancel">取消</button></div>' +
+      modal.innerHTML = '<div class="box"><b>接入大模型</b>' +
+        '<div style="margin:6px 0"><label><input type="radio" name="wiki-mode" value="local"> 本地 Ollama（免费）</label>　' +
+        '<label><input type="radio" name="wiki-mode" value="api"> DeepSeek API（需 Key）</label></div>' +
+        '<div id="wiki-api-fields"><div>填入 API Key（只存本机浏览器，不上传）：</div>' +
+        '<input id="wiki-key-input" type="password" placeholder="sk-..."></div>' +
+        '<div id="wiki-local-fields" style="display:none"><div>本地模型名（Ollama 里已装好的）：</div>' +
+        '<input id="wiki-local-model" type="text" placeholder="deepseek-r1:7b">' +
+        '<div style="font-size:12px;margin-top:4px;opacity:.8">需先启动 Ollama；本机 8GB 显存建议 7b/8b。</div></div>' +
+        '<div style="margin-top:8px"><button id="wiki-key-test">测试连接</button>' +
+        '<button id="wiki-key-save">保存并启动</button><button id="wiki-key-cancel">取消</button></div>' +
         '<div id="wiki-key-result" style="margin-top:8px;font-size:12px;min-height:16px"></div></div>';
       document.body.appendChild(modal);
+      const modeRadios = () => [...modal.querySelectorAll('input[name="wiki-mode"]')];
+      const currentMode = () => (modeRadios().find(r => r.checked) || {}).value || 'api';
+      const syncFields = () => {
+        const local = currentMode() === 'local';
+        modal.querySelector('#wiki-api-fields').style.display = local ? 'none' : 'block';
+        modal.querySelector('#wiki-local-fields').style.display = local ? 'block' : 'none';
+        modal.querySelector('#wiki-key-result').textContent = '';
+      };
+      modeRadios().forEach(r => { r.onchange = syncFields; });
       modal.querySelector('#wiki-key-cancel').onclick = () => { modal.style.display = 'none'; };
       modal.querySelector('#wiki-key-test').onclick = async () => {
         const btn = modal.querySelector('#wiki-key-test');
         const out = modal.querySelector('#wiki-key-result');
+        const mode = currentMode();
         const key = modal.querySelector('#wiki-key-input').value.trim();
+        const lm = modal.querySelector('#wiki-local-model').value.trim();
         btn.disabled = true; out.textContent = '测试中…'; out.style.color = '#c9a6e8';
-        const r = await probeKey(key);
+        const r = await probeConnection(mode, key, lm);
         btn.disabled = false; out.textContent = r.msg;
         out.style.color = r.ok ? '#7ee0a0' : '#ff8a8a';
       };
       modal.querySelector('#wiki-key-save').onclick = () => {
+        state.mode = currentMode();
+        localStorage.setItem(MODE_STORE, state.mode);
         state.key = modal.querySelector('#wiki-key-input').value.trim();
         localStorage.setItem(KEY_STORE, state.key);
+        state.localModel = modal.querySelector('#wiki-local-model').value.trim() || 'deepseek-r1:7b';
+        localStorage.setItem(LOCAL_MODEL_STORE, state.localModel);
         state.enabled = true;
         localStorage.setItem(ON_STORE, '1');
         modal.style.display = 'none';
-        bubble('Wiki 已启动');
+        bubble(state.mode === 'local' ? 'Wiki 已启动（本地模型）' : 'Wiki 已启动');
       };
     }
+    // 回填当前配置
+    const checked = modal.querySelector('input[name="wiki-mode"][value="' + state.mode + '"]');
+    if (checked) checked.checked = true;
     modal.querySelector('#wiki-key-input').value = state.key;
+    modal.querySelector('#wiki-local-model').value = state.localModel;
+    const apiF = modal.querySelector('#wiki-api-fields'), localF = modal.querySelector('#wiki-local-fields');
+    apiF.style.display = state.mode === 'local' ? 'none' : 'block';
+    localF.style.display = state.mode === 'local' ? 'block' : 'none';
+    modal.querySelector('#wiki-key-result').textContent = '';
     modal.style.display = 'flex';
   }
 
@@ -660,17 +737,23 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     // Tauri 下 dirHandle 只是"根"的标记（'.'），绝对路径存在 Rust 端，不随消息传。
     state.dirHandle = cfg.root ? '.' : '';
     if (cfg.sysprompt) state.sysprompt = cfg.sysprompt;
+    if (cfg.mode) state.mode = cfg.mode;
+    if (cfg.localModel) state.localModel = cfg.localModel;
     localStorage.setItem(ON_STORE, state.enabled ? '1' : '0');
   };
   window.cat.wikiEnabled = on => { state.enabled = !!on; };
 
   // dev 接口：不拖文件也能测（无头/控制台验证）
   if (K.dev) {
-    window.cat.wikiStatus = () => ({ enabled: state.enabled, key: !!state.key, dir: !!state.dirHandle, nodes: graphNodes.length });
+    window.cat.wikiStatus = () => ({ enabled: state.enabled, mode: state.mode, localModel: state.localModel, key: !!state.key, dir: !!state.dirHandle, nodes: graphNodes.length });
     window.cat.wikiFeedText = (text, name) => consume(name || 'dev-note.md', text);
     window.cat.wikiOpenGraph = openGraph;
     window.cat.wikiSetKey = k => { state.key = k; localStorage.setItem(KEY_STORE, k); };
-    window.cat.wikiTestKey = k => probeKey(k);   // dev：验证 Key 连接
+    window.cat.wikiTestKey = k => probeKey(k);   // dev：验证 API Key 连接
+    window.cat.wikiSetMode = m => { state.mode = m === 'local' ? 'local' : 'api'; localStorage.setItem(MODE_STORE, state.mode); };
+    window.cat.wikiSetLocalModel = m => { state.localModel = m; localStorage.setItem(LOCAL_MODEL_STORE, m); };
+    window.cat.wikiTestConnection = (mode, key, lm) => probeConnection(mode, key, lm); // dev：测两种模式
+    window.cat.wikiParseJson = parseModelJson;   // dev：验证 think 块剥离/JSON 容错
     window.cat.wikiGetPrompt = () => state.sysprompt;
     window.cat.wikiSetPrompt = v => { state.sysprompt = v || DEFAULT_PROMPT; };
     window.cat.wikiSetDir = h => { state.dirHandle = h; };   // dev：注入目录句柄（测试用）

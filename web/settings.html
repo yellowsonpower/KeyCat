@@ -36,10 +36,24 @@
 <h2>Wiki（吃 md → 整理落盘 → 知识图谱）</h2>
 <div class="card">
   <div class="row">
+    <div class="head"><label>大模型来源</label></div>
+    <div style="margin-top:8px">
+      <label><input type="radio" name="wiki-mode" value="local"> 本地 Ollama（免费）</label>
+      　<label><input type="radio" name="wiki-mode" value="api"> DeepSeek API（需 Key）</label>
+    </div>
+  </div>
+  <div class="row" id="wiki-api-row">
     <div class="head"><label for="wiki-key">DeepSeek API Key</label></div>
     <input id="wiki-key" type="password" placeholder="sk-…（只存本机）" style="width:100%;margin-top:8px;padding:7px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--text)">
     <div class="hint">只存本机配置文件，不上传；留空则保存时不改动。</div>
-    <button id="wiki-test" style="margin-top:8px">测试连接</button>
+  </div>
+  <div class="row" id="wiki-local-row" style="display:none">
+    <div class="head"><label for="wiki-local-model">本地模型名（Ollama）</label></div>
+    <input id="wiki-local-model" type="text" placeholder="deepseek-r1:7b" style="width:100%;margin-top:8px;padding:7px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--text)">
+    <div class="hint">需先启动 Ollama 并拉好模型；8GB 显存建议 7b/8b。</div>
+  </div>
+  <div class="row">
+    <button id="wiki-test">测试连接（当前模式）</button>
     <div id="wiki-test-result" class="hint" style="min-height:16px"></div>
   </div>
   <div class="row">
@@ -151,42 +165,69 @@ const DEFAULT_WIKI_PROMPT = [
   'links 从"本次生成的页面标题"或"已有 wiki 页面标题"里选，最多 4 个，互相有关联的页面要链接起来，没有就空数组。',
   '要点 points 每条一行，最多 12 条。摘要 summary 一段话，不超过 300 字。标题要独特，别和已有页面重名。',
 ].join('\n');
+const wikiMode = () => (document.querySelector('input[name="wiki-mode"]:checked') || {}).value || 'api';
+const syncWikiMode = () => {
+  const local = wikiMode() === 'local';
+  document.getElementById('wiki-api-row').style.display = local ? 'none' : 'block';
+  document.getElementById('wiki-local-row').style.display = local ? 'block' : 'none';
+  document.getElementById('wiki-test-result').textContent = '';
+};
+document.querySelectorAll('input[name="wiki-mode"]').forEach(r => r.addEventListener('change', syncWikiMode));
 window.initWiki = cfg => {
   document.getElementById('wiki-key').value = cfg.key || '';
+  document.getElementById('wiki-local-model').value = cfg.localModel || 'deepseek-r1:7b';
   document.getElementById('wiki-root').value = cfg.root || '';
   document.getElementById('wiki-enabled').checked = !!cfg.enabled;
   document.getElementById('wiki-prompt').value = cfg.sysprompt || DEFAULT_WIKI_PROMPT;
+  const mode = cfg.mode === 'local' ? 'local' : 'api';
+  const radio = document.querySelector('input[name="wiki-mode"][value="' + mode + '"]');
+  if (radio) radio.checked = true;
+  syncWikiMode();
 };
 document.getElementById('wiki-prompt-default').addEventListener('click', () => {
   document.getElementById('wiki-prompt').value = DEFAULT_WIKI_PROMPT;
 });
 document.getElementById('wiki-test').addEventListener('click', async () => {
-  const key = document.getElementById('wiki-key').value.trim();
   const out = document.getElementById('wiki-test-result');
-  if (!key) { out.textContent = '请先填 Key'; out.style.color = '#e88'; return; }
+  const mode = wikiMode();
   out.textContent = '测试中…'; out.style.color = '';
   try {
-    const res = await fetch('https://api.deepseek.com/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
-    });
-    if (res.ok) { out.textContent = '连接成功，Key 可用'; out.style.color = '#7c8'; }
-    else if (res.status === 401) { out.textContent = 'Key 无效或已过期（401）'; out.style.color = '#e88'; }
-    else if (res.status === 402 || res.status === 429) { out.textContent = '额度不足或请求超限（' + res.status + '）'; out.style.color = '#e88'; }
-    else { out.textContent = '连接失败 HTTP ' + res.status; out.style.color = '#e88'; }
+    if (mode === 'local') {
+      const model = document.getElementById('wiki-local-model').value.trim() || 'deepseek-r1:7b';
+      const res = await fetch('http://localhost:11434/v1/chat/completions', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
+      });
+      if (res.ok) { out.textContent = '本地模型连接成功（' + model + '）'; out.style.color = '#7c8'; }
+      else { let d = ''; try { d = (await res.json()).error?.message || ''; } catch (_) {}
+        out.textContent = '本地模型 HTTP ' + res.status + (d ? '：' + d : ''); out.style.color = '#e88'; }
+    } else {
+      const key = document.getElementById('wiki-key').value.trim();
+      if (!key) { out.textContent = '请先填 Key'; out.style.color = '#e88'; return; }
+      const res = await fetch('https://api.deepseek.com/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+        body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
+      });
+      if (res.ok) { out.textContent = '连接成功，Key 可用'; out.style.color = '#7c8'; }
+      else if (res.status === 401) { out.textContent = 'Key 无效或已过期（401）'; out.style.color = '#e88'; }
+      else if (res.status === 402 || res.status === 429) { out.textContent = '额度不足或请求超限（' + res.status + '）'; out.style.color = '#e88'; }
+      else { out.textContent = '连接失败 HTTP ' + res.status; out.style.color = '#e88'; }
+    }
   } catch (e) {
-    out.textContent = '连不上服务器，检查网络：' + (e.message || e);
+    out.textContent = (mode === 'local' ? '连不上 Ollama，请先启动服务：' : '连不上服务器，检查网络：') + (e.message || e);
     out.style.color = '#e88';
   }
 });
 document.getElementById('wiki-save').addEventListener('click', () => {
+  const mode = wikiMode();
   const key = document.getElementById('wiki-key').value.trim();
+  const localModel = document.getElementById('wiki-local-model').value.trim() || 'deepseek-r1:7b';
   const root = document.getElementById('wiki-root').value.trim();
   const enabled = document.getElementById('wiki-enabled').checked;
   const sysprompt = document.getElementById('wiki-prompt').value.trim();
   if (enabled && !root) { alert('请先填写 Wiki 目录的绝对路径'); return; }
-  wikiSend({ key, root, enabled, sysprompt });
+  wikiSend({ mode, key, localModel, root, enabled, sysprompt });
   // 本地提示（这是普通设置窗口，能显示 alert）
   const b = document.getElementById('wiki-save');
   const old = b.textContent; b.textContent = '已保存 ✓';

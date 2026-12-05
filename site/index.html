@@ -38,6 +38,9 @@
   /* 下载版本标注：静态写死保证可见，JS 再从 stats.json 同步为实际版本 */
   .ver { color: var(--ink-2); font-size: 13px; margin: 14px 0 0; }
   .ver b { color: var(--accent); }
+  /* 下载次数统计：数字高亮，和版本行同一行内展示 */
+  .dl-count { color: var(--ink-2); font-size: 13px; margin: 10px 0 0; }
+  .dl-count b { color: var(--accent); font-size: 16px; font-variant-numeric: tabular-nums; }
 
   .demo { text-align: center; }
   .switch { display: inline-flex; gap: 8px; margin-bottom: 16px; }
@@ -104,6 +107,7 @@
       <span>直接下载 Windows 版<small id="dl-sub">v1.2.5 · Windows 10/11 · 64 位 · 免费</small></span>
     </a>
     <p class="ver">当前版本 <b id="dl-ver">v1.2.5</b><span id="dl-date"> · 2026-12-05 发布</span> · 像素腿八爪鱼</p>
+    <p class="dl-count">📥 已被下载 <b id="dl-num">61</b> 次 · 统计来自 GitHub Releases</p>
   </div>
 
   <div class="demo">
@@ -185,6 +189,7 @@
     if (!s || !s.version) return;
     $('dl-ver').textContent = s.version;
     $('dl-sub').firstChild.textContent = s.version + ' · ';
+    if (typeof s.downloads === 'number') $('dl-num').textContent = s.downloads.toLocaleString('zh-CN');
     if (s.published) {
       const d = new Date(s.published);
       $('dl-date').textContent = ' · ' + d.getUTCFullYear() + '-' +

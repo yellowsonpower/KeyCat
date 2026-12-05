@@ -5,13 +5,27 @@
 (() => {
   const KEY_STORE = 'keycat.wiki.key';        // localStorage: DeepSeek API Key
   const ON_STORE = 'keycat.wiki.enabled';     // localStorage: Wiki 功能开关
+  const PROMPT_STORE = 'keycat.wiki.sysprompt'; // localStorage: 用户可编辑的系统词元
   const MODEL = 'deepseek-chat';
   const API_URL = 'https://api.deepseek.com/chat/completions';
   const inTauri = typeof window.__TAURI_INTERNALS__ !== 'undefined';
 
+  // 默认系统词元：一篇 md 拆成多个 wiki 页面，页面之间互相链接，图谱才能长成网。
+  // 注意：这里只放"规则"，"已有标题""原文"是每次动态拼进 user 消息的数据，不固化在词元里。
+  // 兼容：旧词元返回单个对象也能用（apiPages 会包成数组）。
+  const DEFAULT_PROMPT = [
+    '你是 wiki 整理助手。把下面这篇 md 笔记拆解成多个 wiki 页面，让知识连成图谱。',
+    '只输出一个 JSON 对象，格式：{"pages":[{"title":"页面标题","type":"页面类型","summary":"一段话摘要","points":["要点1"],"links":["其他页面标题"]}]}',
+    '拆解要求：抽出 3-8 个页面。1 个 source 页概括整篇原文；其余是 entity（有名字的具体事物，如工具/项目/人物）和 concept（想法/方法/规则/抽象）。',
+    'type 必须是：source、entity、concept（也可用 comparison/query/synthesis/finding）。',
+    'links 从"本次生成的页面标题"或"已有 wiki 页面标题"里选，最多 4 个，互相有关联的页面要链接起来，没有就空数组。',
+    '要点 points 每条一行，最多 12 条。摘要 summary 一段话，不超过 300 字。标题要独特，别和已有页面重名。',
+  ].join('\n');
+
   const state = {
     key: localStorage.getItem(KEY_STORE) || '',
     enabled: localStorage.getItem(ON_STORE) === '1',
+    sysprompt: localStorage.getItem(PROMPT_STORE) || DEFAULT_PROMPT,
     dirHandle: null,        // FileSystemDirectoryHandle，存 IndexedDB
     graphOpen: false,
   };
@@ -57,14 +71,14 @@
     g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r);
     g.arcTo(x, y, x + w, y, r); g.closePath();
   }
-  function bubble(text) {
+  function bubble(text, warn) {
     if (!K.scene || !K.creature || !K.creature.head) return;
     const c = document.createElement('canvas');
     c.width = 512; c.height = 128;
     const g = c.getContext('2d');
     g.fillStyle = 'rgba(28,22,36,0.92)';
     roundRect(g, 8, 18, 496, 92, 24); g.fill();
-    g.strokeStyle = '#f29ac6'; g.lineWidth = 4; g.stroke();
+    g.strokeStyle = warn ? '#fb923c' : '#f29ac6'; g.lineWidth = 4; g.stroke();
     g.fillStyle = '#fff5fb';
     g.font = 'bold 44px "Microsoft YaHei", sans-serif';
     g.textAlign = 'center'; g.textBaseline = 'middle';
@@ -112,6 +126,16 @@
     const w = await f.createWritable();
     await w.write(text); await w.close();
   }
+  // 读文本（日志追加用），两种后端都支持；读不到时抛错由调用方吞掉。
+  async function readText(dir, name) {
+    if (inTauri) {
+      const path = dir ? dir + '/' + name : name;
+      const r = await wikiIpc({ action: 'read', path });
+      if (!r || !r.ok) throw new Error((r && r.error) || 'wiki read failed');
+      return r.text || '';
+    }
+    return (await (await dir.getFileHandle(name)).getFile()).text();
+  }
   async function readPages(dir, out = []) {
     // 递归读 wiki/ 及其子目录（entities / concepts / sources ...），跳过索引和日志
     if (inTauri) {
@@ -158,44 +182,48 @@
     if (/^[A-Z0-9][A-Za-z0-9.+#\- ]{2,}$/i.test(title) || /PySide6|DeepSeek|OpenAI|Function\s*Calling/i.test(n)) return 'entity';
     return 'concept';
   }
-  function rulePage(name, text) {
+  // 规则降级：按 md 标题拆成 1 个 source 页 + 若干子页，让没有 API 时图谱也能成网。
+  function rulePages(name, text) {
     const lines = text.split(/\r?\n/);
-    // 优先用 md 的一级标题做页面名，图谱的 [[链接]] 才对得上；没有才退回文件名
     const h1 = lines.find(l => /^#\s+/.test(l));
-    const title = h1 ? h1.replace(/^#\s*/, '').trim() : name.replace(/\.md$/i, '');
+    const rootTitle = h1 ? h1.replace(/^#\s*/, '').trim() : name.replace(/\.md$/i, '');
     const firstPara = lines.find(l => l.trim() && !/^#/.test(l)) || '';
-    const points = lines.filter(l => /^#{1,3}\s+/.test(l)).map(l => l.replace(/^#+\s*/, ''));
-    const links = [...text.matchAll(/\[\[([^\]]+)\]\]/g)].map(m => m[1]);
-    return { title, type: guessType(name, title), summary: firstPara.slice(0, 120),
-      points: points.slice(0, 12), links, fallback: true };
-  }
-  async function apiPage(name, text, titles) {
-    // Tauri 下 Key 存在 Rust 配置里，现取现用，不进 localStorage
-    if (inTauri) {
-      const r = await wikiIpc({ action: 'key' });
-      state.key = (r && r.key) || '';
-    }
-    const prompt = [
-      '你是 wiki 整理助手。已有 wiki 页面标题：' + (titles.join('、') || '无') + '。',
-      '把下面这篇 md 笔记整理成一个 wiki 页面。只输出一个 JSON 对象，格式：',
-      '{"title":"页面标题","type":"页面类型","summary":"一段话摘要","points":["要点1","要点2"],"links":["已有页面标题"]}',
-      'type 必须是这几种之一：source（原始笔记/摘要）、entity（有名字的具体事物，如工具/项目/人物）、concept（想法/方法/规则/抽象）。',
-      'links 只能从"已有 wiki 页面标题"里选，最多 3 个，没有就空数组。',
-      '笔记内容：\n' + text.slice(0, 10000),
-    ].join('\n');
-    const res = await fetch(API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + state.key },
-      body: JSON.stringify({
-        model: MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.3,
-        response_format: { type: 'json_object' },
-      }),
+    const sections = lines.filter(l => /^#{2,3}\s+/.test(l)).map(l => l.replace(/^#+\s*/, '').trim());
+    const pages = [{
+      title: rootTitle, type: 'source', summary: firstPara.slice(0, 120),
+      points: sections.slice(0, 12), links: [], fallback: true,
+    }];
+    sections.slice(0, 7).forEach(t => {
+      pages.push({ title: t, type: guessType(name, t), summary: '来自原文小节：' + t,
+        points: [], links: [rootTitle], fallback: true });
     });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
-    const obj = JSON.parse(data.choices[0].message.content);
+    pages[0].links = pages.slice(1).map(p => p.title);
+    return pages;
+  }
+  // 测试 Key 能否调通 DeepSeek：发一条极简请求，返回 {ok, msg}。
+  // 网页/桌面都用前端直连（桌面 CSP 为 null），不进 Rust，改动最小。
+  async function probeKey(key) {
+    key = (key || '').trim();
+    if (!key) return { ok: false, msg: '请先填 Key' };
+    try {
+      const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+        body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: '回复 OK' }], max_tokens: 8 }),
+      });
+      if (res.ok) return { ok: true, msg: '连接成功，Key 可用' };
+      let detail = '';
+      try { const d = await res.json(); detail = (d.error && d.error.message) || ''; } catch (_) {}
+      if (res.status === 401) return { ok: false, msg: 'Key 无效或已过期（401）' };
+      if (res.status === 402 || res.status === 429) return { ok: false, msg: '额度不足或请求超限（' + res.status + '）' };
+      return { ok: false, msg: 'HTTP ' + res.status + (detail ? '：' + detail : '') };
+    } catch (e) {
+      return { ok: false, msg: '连不上服务器，检查网络：' + (e.message || e) };
+    }
+  }
+
+  // 把一条 API 返回的对象规范成页面；type/数组做防御，避免脏数据落盘
+  function normPage(obj, name) {
     return {
       title: String(obj.title || name.replace(/\.md$/i, '')).slice(0, 80),
       type: normType(obj.type || guessType(name, String(obj.title || ''))),
@@ -204,6 +232,43 @@
       links: (Array.isArray(obj.links) ? obj.links : []).slice(0, 6).map(String),
       fallback: false,
     };
+  }
+  async function apiPages(name, text, titles) {
+    // Tauri 下 Key 存在 Rust 配置里，现取现用，不进 localStorage
+    if (inTauri) {
+      const r = await wikiIpc({ action: 'key' });
+      state.key = (r && r.key) || '';
+    }
+    if (!state.key) throw new Error('no key');
+    // 桌面版词元也存在 Rust 配置里，现取现用；网页版用本地已加载的。
+    let sys = state.sysprompt || DEFAULT_PROMPT;
+    if (inTauri) {
+      const pr = await wikiIpc({ action: 'sysprompt' });
+      if (pr && pr.sysprompt) sys = pr.sysprompt;
+    }
+    // system = 词元（规则），user = 每次动态数据（已有标题 + 原文），二者分离。
+    const userMsg = [
+      '已有 wiki 页面标题：' + (titles.join('、') || '无') + '。',
+      '笔记内容：\n' + text.slice(0, 10000),
+    ].join('\n');
+    const res = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + state.key },
+      body: JSON.stringify({
+        model: MODEL,
+        messages: [{ role: 'system', content: sys }, { role: 'user', content: userMsg }],
+        temperature: 0.3,
+        response_format: { type: 'json_object' },
+      }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const obj = JSON.parse(data.choices[0].message.content);
+    // 新词元返回 {pages:[...]}；旧词元返回单页对象，包成数组保持兼容。
+    const arr = Array.isArray(obj.pages) ? obj.pages : [obj];
+    const pages = arr.slice(0, 8).map(p => normPage(p && typeof p === 'object' ? p : {}, name));
+    if (!pages.length) throw new Error('empty pages');
+    return pages;
   }
   // ---- 落盘独立知识图谱 HTML：自包含（双击可开），数据与 wiki 同目录 ----
   function buildGraphHtml(pages) {
@@ -270,56 +335,65 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
 
   async function consume(name, text) {
     const titles = await listTitles();
-    let page, note = '';
+    let made, note = '';
     try {
-      if (!state.key) throw new Error('no key');
-      page = await apiPage(name, text, titles);
+      // 不在这里判断 state.key：桌面版 Key 存在 Rust，apiPages() 内部会现取。
+      made = await apiPages(name, text, titles);
     } catch (err) {
-      page = rulePage(name, text);
+      made = rulePages(name, text);
       note = '（规则版）';
+      console.warn('[wiki] API 不可用，降级为规则整理：', err && err.message);
     }
-    if (!state.dirHandle) { bubble('未选 Wiki 目录'); return page; }
-    // 原文备份
+    if (!state.dirHandle) { bubble('未选 Wiki 目录'); return made; }
+    // 原文备份（整篇 md 只存一份）
     const rawDir = await subDir(await subDir(state.dirHandle, 'raw'), 'sources');
     await writeText(rawDir, safeName(name), text);
-    // wiki 页面：按 type 分目录（wiki/entities/、wiki/concepts/、wiki/sources/ ...）
+    // wiki 页面：一篇 md 拆出的多个页面，逐个按 type 分目录落盘。
+    // 文件名用页面标题（不是 md 文件名），否则多页会互相覆盖。
     const wikiDir = await subDir(state.dirHandle, 'wiki');
-    const typeDirName = TYPE_DIR[page.type] || 'concepts';
-    const typeDir = await subDir(wikiDir, typeDirName);
-    const slug = safeName(name.replace(/\.md$/i, '')) + '.md';
-    const body = [
-      '---',
-      'type: ' + page.type,
-      'title: ' + page.title,
-      'sources:',
-      '  - raw/sources/' + safeName(name),
-      'created: ' + new Date().toISOString().slice(0, 10),
-      '---',
-      '',
-      '# ' + page.title,
-      '',
-      '> ' + page.summary,
-      '',
-      '## 要点',
-      ...(page.points.length ? page.points.map(p => '- ' + p) : ['- （无）']),
-      '',
-      '## 关联',
-      ...(page.links.length ? page.links.map(l => '- [[' + l + ']]') : ['- （暂无）']),
-      '',
-    ].join('\n');
-    await writeText(typeDir, slug, body);
-    // 索引 + 日志（索引仍在 wiki 根目录）
+    const used = new Set();
+    for (const page of made) {
+      const typeDirName = TYPE_DIR[page.type] || 'concepts';
+      const typeDir = await subDir(wikiDir, typeDirName);
+      let slug = safeName(page.title) + '.md';
+      // 标题撞名时加序号，避免覆盖已有页面
+      if (used.has(slug)) slug = safeName(page.title) + '_' + (used.size + 1) + '.md';
+      used.add(slug);
+      const body = [
+        '---',
+        'type: ' + page.type,
+        'title: ' + page.title,
+        'sources:',
+        '  - raw/sources/' + safeName(name),
+        'created: ' + new Date().toISOString().slice(0, 10),
+        '---',
+        '',
+        '# ' + page.title,
+        '',
+        '> ' + page.summary,
+        '',
+        '## 要点',
+        ...(page.points.length ? page.points.map(p => '- ' + p) : ['- （无）']),
+        '',
+        '## 关联',
+        ...(page.links.length ? page.links.map(l => '- [[' + l + ']]') : ['- （暂无）']),
+        '',
+      ].join('\n');
+      await writeText(typeDir, slug, body);
+    }
+    // 索引 + 日志：都基于重新扫描的全部页面，图谱也一样。
     const pages = await readPages(wikiDir);
     const index = '# Wiki 索引\n\n' + pages.map(p => '- [[' + p.title + ']]（' + p.type + '）' + (p.summary ? ' — ' + p.summary : '')).join('\n') + '\n';
     await writeText(wikiDir, 'index.md', index);
     let log = '';
-    try { log = await (await wikiDir.getFileHandle('log.md')).getFile().then(f => f.text()); } catch (_) { /* 首次没有 log */ }
-    await writeText(wikiDir, 'log.md', log + '- ' + new Date().toLocaleString() + ' 消化 ' + name + ' → [[' + page.title + ']]\n');
-    // 落盘独立知识图谱 html（自包含，双击可开）
+    try { log = await readText(wikiDir, 'log.md'); } catch (_) { /* 首次没有 log */ }
+    const madeTitles = made.map(p => '[[' + p.title + ']]').join('、');
+    await writeText(wikiDir, 'log.md', log + '- ' + new Date().toLocaleString() + ' 消化 ' + name + ' → ' + madeTitles + '（' + made.length + ' 页）\n');
     await writeText(wikiDir, '知识图谱.html', buildGraphHtml(pages));
-    bubble('已消化成 Wiki' + note);
+    // 规则版是降级结果（没做 AI 分析），用醒目警告色，避免用户误以为分析过。
+    bubble(note ? '未接入 AI · 仅规则整理' : '已消化成 Wiki · ' + made.length + ' 页', !!note);
     if (state.graphOpen) refreshGraph();
-    return page;
+    return made;
   }
 
   // ---- 吃 md：与 eat-drop.js 并存，只处理 .md，各做各的 ----
@@ -374,6 +448,7 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     }
     function sep() { const d = document.createElement('div'); d.className = 'sep'; menu.appendChild(d); }
     item('接入大模型（DeepSeek Key）', openKeyModal);
+    item('编辑系统词元', openPromptModal);
     item('选择 Wiki 目录', pickDir);
     sep();
     item('Wiki 功能：' + (state.enabled ? '开（点此关闭）' : '关（点此开启）'), () => {
@@ -405,9 +480,19 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
       modal.id = 'wiki-modal';
       modal.innerHTML = '<div class="box"><b>接入 DeepSeek</b><div>填入 API Key（只存本机浏览器，不上传）：</div>' +
         '<input id="wiki-key-input" type="password" placeholder="sk-..."><div>' +
-        '<button id="wiki-key-save">保存并启动</button><button id="wiki-key-cancel">取消</button></div></div>';
+        '<button id="wiki-key-test">测试连接</button><button id="wiki-key-save">保存并启动</button><button id="wiki-key-cancel">取消</button></div>' +
+        '<div id="wiki-key-result" style="margin-top:8px;font-size:12px;min-height:16px"></div></div>';
       document.body.appendChild(modal);
       modal.querySelector('#wiki-key-cancel').onclick = () => { modal.style.display = 'none'; };
+      modal.querySelector('#wiki-key-test').onclick = async () => {
+        const btn = modal.querySelector('#wiki-key-test');
+        const out = modal.querySelector('#wiki-key-result');
+        const key = modal.querySelector('#wiki-key-input').value.trim();
+        btn.disabled = true; out.textContent = '测试中…'; out.style.color = '#c9a6e8';
+        const r = await probeKey(key);
+        btn.disabled = false; out.textContent = r.msg;
+        out.style.color = r.ok ? '#7ee0a0' : '#ff8a8a';
+      };
       modal.querySelector('#wiki-key-save').onclick = () => {
         state.key = modal.querySelector('#wiki-key-input').value.trim();
         localStorage.setItem(KEY_STORE, state.key);
@@ -420,6 +505,36 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     modal.querySelector('#wiki-key-input').value = state.key;
     modal.style.display = 'flex';
   }
+
+  // 编辑系统词元：网页版入口（桌面版在设置窗口改，存 Rust）。
+  let promptModal = null;
+  function openPromptModal() {
+    if (inTauri) { bubble('请在托盘菜单→Wiki→设置中编辑词元'); return; }
+    if (!promptModal) {
+      promptModal = document.createElement('div');
+      promptModal.id = 'wiki-prompt-modal';
+      promptModal.innerHTML = '<div class="box" style="max-width:520px"><b>编辑系统词元</b>' +
+        '<div style="font-size:12px;margin:6px 0">这段规则会作为 system 消息喂给 DeepSeek；"已有标题""原文"由程序每次自动附加，不用写在这里。</div>' +
+        '<textarea id="wiki-prompt-input" rows="10" style="width:100%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #8a55c4;background:#241c30;color:#f4eefb;font:12px/1.5 monospace"></textarea>' +
+        '<div style="margin-top:8px"><button id="wiki-prompt-save">保存</button>' +
+        '<button id="wiki-prompt-default">恢复默认</button><button id="wiki-prompt-cancel">取消</button></div></div>';
+      document.body.appendChild(promptModal);
+      promptModal.querySelector('#wiki-prompt-cancel').onclick = () => { promptModal.style.display = 'none'; };
+      promptModal.querySelector('#wiki-prompt-default').onclick = () => {
+        promptModal.querySelector('#wiki-prompt-input').value = DEFAULT_PROMPT;
+      };
+      promptModal.querySelector('#wiki-prompt-save').onclick = () => {
+        const v = promptModal.querySelector('#wiki-prompt-input').value.trim();
+        state.sysprompt = v || DEFAULT_PROMPT;
+        localStorage.setItem(PROMPT_STORE, state.sysprompt);
+        promptModal.style.display = 'none';
+        bubble('系统词元已保存');
+      };
+    }
+    promptModal.querySelector('#wiki-prompt-input').value = state.sysprompt || DEFAULT_PROMPT;
+    promptModal.style.display = 'flex';
+  }
+
   async function pickDir() {
     if (inTauri) { bubble('请在托盘菜单→Wiki→设置中选目录'); return; }
     if (typeof window.showDirectoryPicker !== 'function') { bubble('请用 Chrome/Edge'); return; }
@@ -544,6 +659,7 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     state.enabled = !!cfg.enabled;
     // Tauri 下 dirHandle 只是"根"的标记（'.'），绝对路径存在 Rust 端，不随消息传。
     state.dirHandle = cfg.root ? '.' : '';
+    if (cfg.sysprompt) state.sysprompt = cfg.sysprompt;
     localStorage.setItem(ON_STORE, state.enabled ? '1' : '0');
   };
   window.cat.wikiEnabled = on => { state.enabled = !!on; };
@@ -554,6 +670,9 @@ function show(i){document.getElementById('ptitle').textContent=NODES[i].id+' · 
     window.cat.wikiFeedText = (text, name) => consume(name || 'dev-note.md', text);
     window.cat.wikiOpenGraph = openGraph;
     window.cat.wikiSetKey = k => { state.key = k; localStorage.setItem(KEY_STORE, k); };
+    window.cat.wikiTestKey = k => probeKey(k);   // dev：验证 Key 连接
+    window.cat.wikiGetPrompt = () => state.sysprompt;
+    window.cat.wikiSetPrompt = v => { state.sysprompt = v || DEFAULT_PROMPT; };
     window.cat.wikiSetDir = h => { state.dirHandle = h; };   // dev：注入目录句柄（测试用）
   }
 })();

@@ -253,6 +253,7 @@ fn on_page_ready(app: &AppHandle) {
             json!({
                 "enabled": h.store.get("wikiEnabled") == Some(&Value::Bool(true)),
                 "root": h.store.get("wikiRoot").and_then(Value::as_str).unwrap_or(""),
+                "sysprompt": h.store.get("wikiSysPrompt").and_then(Value::as_str).unwrap_or(""),
             })
         };
         js(app, &format!("cat.wikiConfig({cfg})"));
@@ -619,9 +620,13 @@ fn on_wiki_config(app: &AppHandle, message: &Value) {
     if let Some(on) = message.get("enabled").and_then(Value::as_bool) {
         h.store.set("wikiEnabled", json!(on));
     }
+    if let Some(p) = message.get("sysprompt").and_then(Value::as_str) {
+        h.store.set("wikiSysPrompt", json!(p));
+    }
     let cfg = json!({
         "enabled": h.store.get("wikiEnabled") == Some(&Value::Bool(true)),
         "root": h.store.get("wikiRoot").and_then(Value::as_str).unwrap_or(""),
+        "sysprompt": h.store.get("wikiSysPrompt").and_then(Value::as_str).unwrap_or(""),
     });
     drop(h);
     // 推送给面板里的 wiki.js，立即生效；Key 不推给页面（提交 API 时现取）。
@@ -673,6 +678,11 @@ fn on_wiki_action(app: &AppHandle, message: &Value) -> Result<Value, String> {
         "key" => {
             let key = { host(app).store.get("wikiKey").and_then(Value::as_str).unwrap_or("").to_string() };
             Ok(json!({ "ok": true, "key": key }))
+        }
+        // 取系统词元（页面把它作为 system 消息喂给 API）
+        "sysprompt" => {
+            let p = { host(app).store.get("wikiSysPrompt").and_then(Value::as_str).unwrap_or("").to_string() };
+            Ok(json!({ "ok": true, "sysprompt": p }))
         }
         // 用系统默认程序打开落盘的图谱 html
         "open" => {
@@ -1120,16 +1130,17 @@ fn open_settings(app: &AppHandle) {
         .initialization_script(BRIDGE)
         .on_page_load(|window, payload| {
             if payload.event() == PageLoadEvent::Finished {
-                let (tune, key, root, enabled) = {
+                let (tune, key, root, enabled, sysprompt) = {
                     let h = host(window.app_handle());
                     let s = h.settings();
                     let key = h.store.get("wikiKey").and_then(Value::as_str).unwrap_or("").to_string();
-                    (s.tune, key, s.wiki_root, s.wiki_enabled)
+                    let p = h.store.get("wikiSysPrompt").and_then(Value::as_str).unwrap_or("").to_string();
+                    (s.tune, key, s.wiki_root, s.wiki_enabled, p)
                 };
                 let _ = window.eval(format!("initTune({tune})"));
                 // 回填 wiki 配置到设置窗口（Key 只显示掩码由前端处理）
                 let _ = window.eval(format!(
-                    "initWiki({})", json!({ "key": key, "root": root, "enabled": enabled })
+                    "initWiki({})", json!({ "key": key, "root": root, "enabled": enabled, "sysprompt": sysprompt })
                 ));
             }
         })

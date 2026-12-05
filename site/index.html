@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>KeyCat 八爪鱼版 · 下载与演示</title>
-<meta name="description" content="KeyCat 桌面宠物：猫咪 / 像素八爪鱼可随时切换。下载 Windows 安装包，或直接在线演示。">
+<meta name="description" content="KeyCat 桌面宠物：猫 / 像素八爪鱼随时切换，吃 md 文档生成 Wiki 知识库与力导向图谱，支持 DeepSeek API 与本地 Ollama 双模型。下载 Windows 安装包或在线演示。">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐙</text></svg>">
 <style>
   :root {
@@ -35,7 +35,7 @@
   .btn:hover { transform: translateY(-2px); }
   .btn svg { width: 24px; height: 24px; flex: none; }
   .btn small { display: block; font-weight: 500; font-size: 12px; opacity: .8; }
-  /* 下载版本标注：静态写死保证可见，JS 再从 stats.json 同步为实际版本（v1.2.5，2026-12-05 · pages resync v123 retry）；桌面版 Wiki 已发布，推一次重触发 Pages 同步 stats.json */
+  /* 下载版本标注：静态写死保证可见，JS 再从 stats.json 同步为实际版本 */
   .ver { color: var(--ink-2); font-size: 13px; margin: 14px 0 0; }
   .ver b { color: var(--accent); }
 
@@ -82,7 +82,15 @@
   .foot-heart { text-align: center; color: var(--ink-2); font-size: 13px; margin-top: 40px; }
   .foot-heart .heart { color: #ff7eb6; }
 
-  @media (max-width: 620px) { .grid { grid-template-columns: 1fr; } }
+  /* 功能卡片 */
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .card { background: var(--bg); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  .card.wide { grid-column: 1 / -1; }
+  .card-ico { font-size: 26px; line-height: 1; margin-bottom: 10px; }
+  .card h3 { margin: 0 0 8px; font-size: 16px; }
+  .card p { margin: 0; color: var(--ink-2); font-size: 14px; line-height: 1.7; }
+  .card .hi { color: var(--accent); font-weight: 700; }
+  @media (max-width: 620px) { .grid { grid-template-columns: 1fr; } .cards { grid-template-columns: 1fr; } }
   @media (max-width: 520px) { .wrap { padding: 36px 14px 48px; } .btn { width: 100%; justify-content: center; } }
 </style>
 </head>
@@ -90,7 +98,7 @@
 <div class="wrap">
   <div class="hero">
     <h1>KeyCat · 八爪鱼版</h1>
-    <p class="lede">一只趴在键盘上的桌面宠物。猫咪和像素八爪鱼，随时切换。</p>
+    <p class="lede">一只趴在键盘上的桌面宠物，也是一座会长大的知识库。</p>
     <a class="btn" id="dl" href="https://github.com/yellowsonpower/KeyCat/releases/latest/download/KeyCat-Windows-Setup.exe">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 21h16"/></svg>
       <span>直接下载 Windows 版<small id="dl-sub">v1.2.5 · Windows 10/11 · 64 位 · 免费</small></span>
@@ -106,6 +114,33 @@
     <div class="stage" id="stage">
       <iframe id="pet" src="cat/index.html" title="KeyCat 实时演示" tabindex="-1"></iframe>
       <div class="hint" id="hint">在这里敲敲键盘、晃晃鼠标，或摸摸它的头</div>
+    </div>
+  </div>
+
+  <div class="panel" id="features">
+    <h2>不只是桌宠</h2>
+    <p class="sub">喂它一份 Markdown，还你一座知识库。</p>
+    <div class="cards">
+      <div class="card">
+        <div class="card-ico">🐙</div>
+        <h3>猫 / 八爪鱼</h3>
+        <p>两种形态随时切换。打字伸爪、鼠标跟随、摸头闭眼，摸烦了还会拿尾巴捶桌。</p>
+      </div>
+      <div class="card">
+        <div class="card-ico">💩</div>
+        <h3>吃文件 · 拉粑粑</h3>
+        <p>任意文件拖给它就会吃掉，随后拉出像素风粑粑——纯图一乐。</p>
+      </div>
+      <div class="card wide">
+        <div class="card-ico">🕸️</div>
+        <h3>Wiki 知识库 + 力导向图谱</h3>
+        <p>拖入 <span class="hi">.md 文档</span>，调用大模型把一篇拆成多页互相链接的 Wiki，落盘到你指定的目录；自动生成 <span class="hi">[[双链]]</span>、entity / concept / source 分类和 index 索引，再配一份<span class="hi">独立的 HTML 力导向图谱</span>，节点按类型上色。其他文件照吃照拉，但不生成 Wiki。</p>
+      </div>
+      <div class="card wide">
+        <div class="card-ico">🤖</div>
+        <h3>本地模型 / API 双模式</h3>
+        <p><span class="hi">DeepSeek API</span> 与 <span class="hi">本地 Ollama</span> 随时切换，都能一键测试连接。本地模式不花 API 钱、零配置，<span class="hi">无需设 OLLAMA_ORIGINS</span>（桌面版走原生代理自动绕开 CORS）；系统词元也能自由编辑。</p>
+      </div>
     </div>
   </div>
 

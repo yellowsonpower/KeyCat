@@ -56,6 +56,20 @@
   }
   #pet { display: block; width: 100%; aspect-ratio: 360 / 368; border: 0; pointer-events: none; }
   .stage.hand { cursor: grab; } .stage.hand.down { cursor: grabbing; }
+  /* 可拖动样例文件卡片：拖它喂八爪鱼，纯展示拉粑粑 */
+  .sample {
+    display: inline-flex; align-items: center; gap: 10px;
+    margin-top: 16px; padding: 10px 16px;
+    background: var(--card); border: 1px dashed var(--accent);
+    border-radius: 12px; cursor: grab; user-select: none;
+    color: var(--ink); font-size: 14px; text-align: left;
+    transition: transform .15s ease, border-color .15s ease;
+  }
+  .sample:hover { transform: translateY(-2px); border-style: solid; }
+  .sample:active { cursor: grabbing; }
+  .sample .fico { font-size: 24px; line-height: 1; }
+  .sample .fname { font-weight: 700; }
+  .sample .fhint { color: var(--ink-2); font-size: 12px; }
   .hint {
     position: absolute; left: 50%; top: 18px; transform: translateX(-50%);
     background: rgb(26 20 48 / 82%); color: #fff; font-size: 13px;
@@ -117,7 +131,11 @@
     </div>
     <div class="stage" id="stage">
       <iframe id="pet" src="cat/index.html" title="KeyCat 实时演示" tabindex="-1"></iframe>
-      <div class="hint" id="hint">在这里敲敲键盘、晃晃鼠标，或摸摸它的头</div>
+      <div class="hint" id="hint">敲敲键盘、晃晃鼠标、摸摸头，或把下面的文件拖给它吃</div>
+    </div>
+    <div class="sample" id="sample" draggable="true" title="按住拖到八爪鱼身上">
+      <span class="fico">📄</span>
+      <span><span class="fname">示例笔记.txt</span><br><span class="fhint">按住我，拖到八爪鱼身上喂它 ↑</span></span>
     </div>
   </div>
 
@@ -215,6 +233,16 @@
   };
   addEventListener('dragover', relayDrop);
   addEventListener('drop', relayDrop);
+
+  // 样例文件卡片：拖动时注入一个 .txt 的 File。用 txt 而非 md，wiki.js 不会碰它，
+  // 只有 eat-drop.js 吃掉并拉粑粑；dataTransfer 经上面的 relayDrop 转发进 iframe。
+  const sample = $('sample');
+  sample.addEventListener('dragstart', e => {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    dt.items.add(new File(['这是一份用来喂八爪鱼的示例文档。'], '示例笔记.txt', { type: 'text/plain' }));
+    dt.effectAllowed = 'copy';
+  });
 
   // iframe 与本页面同源，加载后把默认生物设成八爪鱼（本项目卖点）。
   frame.addEventListener('load', () => {

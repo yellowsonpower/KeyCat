@@ -146,7 +146,7 @@
   let creature = 'octopus';
 
   // 下载版本从 stats.json 读取，和 release 保持一致；失败就保留页面里的静态标注。
-  fetch('stats.json').then(r => r.ok ? r.json() : null).then(s => {
+  fetch('stats.json?t=' + Date.now()).then(r => r.ok ? r.json() : null).then(s => {
     if (!s || !s.version) return;
     $('dl-ver').textContent = s.version;
     $('dl-sub').firstChild.textContent = s.version + ' · ';
